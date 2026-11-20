@@ -307,29 +307,70 @@ func upsertCashConvertersSummaryBatch(
 }
 
 func (q *Query) EnqueueCashConvertersDetailJobs(ctx context.Context, listingID string, firstSeenAt time.Time, priority int) error {
-	return enqueueCashConvertersDetailJobs(q.db.WithContext(ctx), []string{listingID}, firstSeenAt, priority)
+	return q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		return enqueueCashConvertersDetailJobs(tx, []string{listingID}, firstSeenAt, priority)
+	})
 }
 
+const maxPendingDetailJobs = 2000
+
+var detailStages = []string{"initial", "plus_5m", "plus_10m", "plus_60m", "plus_300m"}
+var detailDelays = []time.Duration{0, 5 * time.Minute, 10 * time.Minute, time.Hour, 5 * time.Hour}
+
 func enqueueCashConvertersDetailJobs(db *gorm.DB, listingIDs []string, firstSeenAt time.Time, priority int) error {
-	stages := []struct {
-		stage string
-		delay time.Duration
-	}{
-		{stage: "initial"},
-		{stage: "plus_5m", delay: 5 * time.Minute},
-		{stage: "plus_10m", delay: 10 * time.Minute},
-		{stage: "plus_60m", delay: 60 * time.Minute},
-		{stage: "plus_300m", delay: 300 * time.Minute},
+	if len(listingIDs) == 0 {
+		return nil
 	}
-	jobs := make([]models.CashConvertersDetailJob, 0, len(listingIDs)*len(stages))
-	now := time.Now().UTC()
+	// The metadata cursor is also the deferred backlog: admission can be capped
+	// without forgetting work when the pending table is full.
+	metas := make([]models.CashConvertersListingMeta, 0, len(listingIDs))
 	for _, id := range listingIDs {
-		for _, stage := range stages {
-			jobs = append(jobs, models.CashConvertersDetailJob{
-				ID: uuid.NewString(), ListingID: id, DueAt: firstSeenAt.Add(stage.delay),
-				Stage: stage.stage, Priority: priority, CreatedAt: now, UpdatedAt: now,
-			})
-		}
+		metas = append(metas, models.CashConvertersListingMeta{ListingID: id, DetailPriority: priority, CreatedAt: firstSeenAt, UpdatedAt: firstSeenAt})
+	}
+	if err := db.Omit("Listing").Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&metas, ccCatalogWriteBatchSize).Error; err != nil {
+		return err
+	}
+	if err := db.Model(&models.CashConvertersListingMeta{}).Where("listingId IN ?", listingIDs).UpdateColumn("detailPriority", gorm.Expr("MAX(detailPriority, ?)", priority)).Error; err != nil {
+		return err
+	}
+	var count int64
+	if err := db.Model(&models.CashConvertersDetailJob{}).Count(&count).Error; err != nil {
+		return err
+	}
+	capacity := maxPendingDetailJobs - int(count)
+	if capacity <= 0 {
+		return nil
+	}
+	var eligible []models.CashConvertersListingMeta
+	if err := db.Where("listingId IN ? AND detailStagesDone = 0 AND NOT EXISTS (SELECT 1 FROM CashConvertersDetailJob j WHERE j.listingId=CashConvertersListingMeta.listingId)", listingIDs).Limit(capacity).Find(&eligible).Error; err != nil {
+		return err
+	}
+	jobs := make([]models.CashConvertersDetailJob, 0, len(eligible))
+	for _, meta := range eligible {
+		jobs = append(jobs, models.CashConvertersDetailJob{ID: uuid.NewString(), ListingID: meta.ListingID, Stage: "initial", DueAt: meta.CreatedAt, Priority: meta.DetailPriority, CreatedAt: meta.CreatedAt, UpdatedAt: firstSeenAt})
+	}
+	if len(jobs) == 0 {
+		return nil
+	}
+	return db.Clauses(clause.OnConflict{DoNothing: true}).CreateInBatches(&jobs, ccCatalogWriteBatchSize).Error
+}
+
+func refillCashConvertersDetails(db *gorm.DB) error {
+	var count int64
+	if err := db.Model(&models.CashConvertersDetailJob{}).Count(&count).Error; err != nil {
+		return err
+	}
+	capacity := maxPendingDetailJobs - int(count)
+	if capacity <= 0 {
+		return nil
+	}
+	var metas []models.CashConvertersListingMeta
+	if err := db.Where("detailStagesDone=0 AND sourceStatus IN ('available','') AND NOT EXISTS (SELECT 1 FROM CashConvertersDetailJob j WHERE j.listingId=CashConvertersListingMeta.listingId)").Order("detailPriority DESC").Order("createdAt DESC").Limit(min(capacity, 100)).Find(&metas).Error; err != nil {
+		return err
+	}
+	jobs := make([]models.CashConvertersDetailJob, 0, len(metas))
+	for _, meta := range metas {
+		jobs = append(jobs, models.CashConvertersDetailJob{ID: uuid.NewString(), ListingID: meta.ListingID, Stage: "initial", DueAt: meta.CreatedAt, Priority: meta.DetailPriority, CreatedAt: meta.CreatedAt, UpdatedAt: time.Now().UTC()})
 	}
 	if len(jobs) == 0 {
 		return nil
@@ -341,17 +382,23 @@ func (q *Query) ListDueCashConvertersDetailJobs(ctx context.Context, limit int, 
 	if limit <= 0 {
 		return []models.CashConvertersDetailJob{}, nil
 	}
+	if err := q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error { return refillCashConvertersDetails(tx) }); err != nil {
+		return nil, err
+	}
 	load := func(stage string, remaining int) ([]models.CashConvertersDetailJob, error) {
 		var jobs []models.CashConvertersDetailJob
 		query := q.db.WithContext(ctx).
-			Where("completedAt IS NULL AND dueAt <= ?", now)
+			Where("dueAt <= ?", now)
 		if stage == "initial" {
-			query = query.Where("stage = ?", stage)
+			query = query.Table("CashConvertersDetailJob INDEXED BY idx_cc_detail_initial_queue").Where("stage = 'initial'")
 		} else {
-			query = query.Where("stage <> ?", "initial")
+			query = query.Table("CashConvertersDetailJob INDEXED BY idx_cc_detail_followup_queue").Where("stage <> 'initial'")
+		}
+		query = query.Order("priority DESC")
+		if stage == "initial" {
+			query = query.Order("createdAt DESC")
 		}
 		err := query.
-			Order("priority DESC").
 			Order("dueAt ASC").
 			Limit(remaining).
 			Find(&jobs).Error
@@ -389,35 +436,77 @@ func (q *Query) DeleteOrphanedCashConvertersChildren(ctx context.Context, listin
 	})
 }
 
+func completeDetailJob(db *gorm.DB, job models.CashConvertersDetailJob, now time.Time) error {
+	stage := -1
+	for i, name := range detailStages {
+		if name == job.Stage {
+			stage = i
+		}
+	}
+	if stage < 0 {
+		return fmt.Errorf("unknown detail stage %q", job.Stage)
+	}
+	next := len(detailStages)
+	for i := stage + 1; i < len(detailStages); i++ {
+		if job.CreatedAt.Add(detailDelays[i]).After(now) {
+			next = i
+			break
+		}
+	}
+	// A completed/failed stage and any missed historical slots become bits, not rows.
+	var unavailable int
+	if err := db.Raw("SELECT EXISTS(SELECT 1 FROM Listing WHERE id=? AND availability='unavailable')", job.ListingID).Scan(&unavailable).Error; err != nil {
+		return err
+	}
+	if unavailable != 0 {
+		next = len(detailStages)
+	}
+	mask := (1 << next) - 1
+	if err := db.Model(&models.CashConvertersListingMeta{}).Where("listingId = ?", job.ListingID).UpdateColumn("detailStagesDone", gorm.Expr("detailStagesDone | ?", mask)).Error; err != nil {
+		return err
+	}
+	if err := db.Delete(&job).Error; err != nil {
+		return err
+	}
+	if next == len(detailStages) {
+		return nil
+	}
+	replacement := models.CashConvertersDetailJob{ID: uuid.NewString(), ListingID: job.ListingID, Stage: detailStages[next], DueAt: job.CreatedAt.Add(detailDelays[next]), Priority: job.Priority, CreatedAt: job.CreatedAt, UpdatedAt: now}
+	return db.Create(&replacement).Error
+}
+
 func (q *Query) CompleteCashConvertersDetailJob(ctx context.Context, id string, now time.Time) error {
-	return q.db.WithContext(ctx).Model(&models.CashConvertersDetailJob{}).
-		Where("id = ?", id).
-		Updates(map[string]interface{}{
-			"completedAt": now,
-			"updatedAt":   now,
-		}).Error
+	return q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var job models.CashConvertersDetailJob
+		if err := tx.Where("id = ?", id).Find(&job).Error; err != nil {
+			return err
+		}
+		if job.ID == "" {
+			return nil
+		}
+		return completeDetailJob(tx, job, now)
+	})
 }
 
 func (q *Query) RetryCashConvertersDetailJob(ctx context.Context, id string, nextDue time.Time, lastErr string) error {
 	now := time.Now().UTC()
-	var job models.CashConvertersDetailJob
-	db := q.db.WithContext(ctx)
-	if err := db.Where("id = ?", id).First(&job).Error; err != nil {
-		return err
-	}
-
-	attempts := job.Attempts + 1
-	updates := map[string]interface{}{
-		"attempts":      attempts,
-		"lastAttemptAt": now,
-		"dueAt":         nextDue,
-		"lastError":     lastErr,
-		"updatedAt":     now,
-	}
-	if attempts >= 3 {
-		updates["completedAt"] = now
-	}
-	return db.Model(&job).Updates(updates).Error
+	return q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var job models.CashConvertersDetailJob
+		if err := tx.Where("id = ?", id).Find(&job).Error; err != nil {
+			return err
+		}
+		if job.ID == "" {
+			return nil
+		}
+		if job.Attempts+1 >= 3 {
+			return completeDetailJob(tx, job, now)
+		}
+		message := []rune(lastErr)
+		if len(message) > 500 {
+			message = message[:500]
+		}
+		return tx.Model(&job).Updates(map[string]interface{}{"attempts": job.Attempts + 1, "lastAttemptAt": now, "dueAt": nextDue, "lastError": string(message), "updatedAt": now}).Error
+	})
 }
 
 func (q *Query) UpdateCashConvertersDetail(
@@ -542,6 +631,9 @@ func (q *Query) SearchCashConvertersCatalog(ctx context.Context, input CashConve
 		if err == nil {
 			return results, nil
 		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 	}
 
 	return q.searchCatalogLIKE(ctx, trimmedText, input, limit)
@@ -641,6 +733,9 @@ func (q *Query) CountCashConvertersCatalog(ctx context.Context, input CashConver
 		count, err := q.countCatalogFTS(ctx, trimmedText, input)
 		if err == nil {
 			return count, nil
+		}
+		if ctx.Err() != nil {
+			return 0, ctx.Err()
 		}
 	}
 	return q.countCatalogLIKE(ctx, trimmedText, input)
@@ -751,25 +846,49 @@ func applyCatalogPhraseFilter(query *gorm.DB, phrases []string, mode string, neg
 	return query.Where(condition, args...)
 }
 
+// Each batch changes metadata and search documents atomically, then releases
+// SQLite's writer. A cancelled/failed pass can resume from available rows.
 func (q *Query) MarkCashConvertersMissingCandidates(ctx context.Context, completedSweepID int64, now time.Time) error {
-	return q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if err := tx.Model(&models.CashConvertersListingMeta{}).
-			Where("lastSeenSweepId < ? AND sourceStatus = ?", completedSweepID, "available").
-			Updates(map[string]interface{}{
-				"sourceStatus":       "suspected_missing",
-				"missingSuspectedAt": now,
-				"updatedAt":          now,
-			}).Error; err != nil {
-			return fmt.Errorf("mark Cash Converters missing candidates: %w", err)
+	// Ten pages of 100 items are a queue work unit, not a wall-clock race.
+	for page := 0; page < 10; page++ {
+		count := 0
+		err := q.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+			var ids []string
+			if err := tx.Model(&models.CashConvertersListingMeta{}).
+				Where("sourceStatus = ? AND lastSeenSweepId < ?", "available", completedSweepID).
+				Order("lastSeenSweepId, listingId").Limit(100).Pluck("listingId", &ids).Error; err != nil {
+				return fmt.Errorf("select Cash Converters missing candidates: %w", err)
+			}
+			count = len(ids)
+			if count == 0 {
+				return nil
+			}
+			if err := tx.Model(&models.CashConvertersListingMeta{}).Where("listingId IN ?", ids).
+				Updates(map[string]interface{}{"sourceStatus": "suspected_missing", "missingSuspectedAt": now, "updatedAt": now}).Error; err != nil {
+				return fmt.Errorf("mark Cash Converters missing candidates: %w", err)
+			}
+			// Disqualify the low-selectivity status index. With an IN list,
+			// SQLite otherwise scans every available document for each small batch.
+			// COALESCE preserves the status filter (including NULL semantics here)
+			// while making listingId's primary key the usable lookup index.
+			if err := tx.Model(&models.CashConvertersSearchDoc{}).
+				Where("listingId IN ? AND COALESCE(sourceStatus, '') = ?", ids, "available").
+				Update("sourceStatus", "suspected_missing").Error; err != nil {
+				return fmt.Errorf("update Cash Converters missing search documents: %w", err)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
 		}
-
-		if err := tx.Model(&models.CashConvertersSearchDoc{}).
-			Where("sourceStatus = ? AND listingId IN (SELECT listingId FROM CashConvertersListingMeta WHERE sourceStatus = ?)", "available", "suspected_missing").
-			Update("sourceStatus", "suspected_missing").Error; err != nil {
-			return fmt.Errorf("update Cash Converters missing search documents: %w", err)
+		if count < 100 {
+			return nil
 		}
-		return nil
-	})
+		if err := yieldMaintenanceWriter(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (q *Query) ListCashConvertersMissingVerificationsDue(ctx context.Context, limit int, now time.Time) ([]models.Listing, error) {

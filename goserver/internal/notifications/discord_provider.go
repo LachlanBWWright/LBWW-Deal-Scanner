@@ -3,8 +3,6 @@ package notifications
 import (
 	"context"
 	"fmt"
-	"math/rand"
-	"time"
 
 	"dealscanner/internal/config"
 )
@@ -34,25 +32,6 @@ func (d *DiscordProvider) IsEnabled() bool {
 	return d.cfg.DiscordToken != "" && d.cfg.BotClientId != "" && d.cfg.DiscordGuildId != ""
 }
 
-var standardPreludes = []string{
-	"Listen up, Jack,",
-	"My fellow Americans,",
-	"Folks,",
-	"Here's the deal,",
-}
-
-var rareNotificationPreludes = []string{
-	"This is a big fu- ...uh... flippable deal,",
-}
-
-func getNotificationPrelude() string {
-	r := rand.New(rand.NewSource(time.Now().UnixNano()))
-	if r.Float64() < 0.01 {
-		return rareNotificationPreludes[r.Intn(len(rareNotificationPreludes))]
-	}
-	return standardPreludes[r.Intn(len(standardPreludes))]
-}
-
 func (d *DiscordProvider) Send(ctx context.Context, notification AppNotification) error {
 	if notification.Kind == "error" {
 		if d.cfg.ErrorChannelId == "" {
@@ -68,17 +47,20 @@ func (d *DiscordProvider) Send(ctx context.Context, notification AppNotification
 	channelId := d.getChannelId(notification.Source)
 	roleId := d.getRoleId(notification.Source)
 	if channelId == "" {
+		if notification.Source == "skinport" || notification.Source == "csfloat" || notification.Source == "dmarket" || notification.Source == "skinbaron" {
+			return fmt.Errorf("SKIN_MARKETS_CHANNEL_ID is not configured")
+		}
+		if notification.Source == "ozbargain" {
+			return fmt.Errorf("OZBARGAIN_CHANNEL_ID is not configured")
+		}
 		return nil
 	}
 
-	prelude := getNotificationPrelude()
-	roleMention := ""
+	dmMessage := notification.Title
+	channelMessage := dmMessage
 	if roleId != "" {
-		roleMention = fmt.Sprintf("<@&%s> ", roleId)
+		channelMessage += fmt.Sprintf("\n<@&%s>", roleId)
 	}
-
-	dmMessage := fmt.Sprintf("%s %s", prelude, notification.Title)
-	channelMessage := roleMention + dmMessage
 
 	qType := ""
 	qId := ""
@@ -92,6 +74,10 @@ func (d *DiscordProvider) Send(ctx context.Context, notification AppNotification
 
 func (d *DiscordProvider) getChannelId(source string) string {
 	switch source {
+	case "skinport", "csfloat", "dmarket", "skinbaron":
+		return d.cfg.SkinMarkets.ChannelID
+	case "ozbargain":
+		return d.cfg.OzBargain.ChannelID
 	case "cashConverters":
 		return d.cfg.CashConvertersChannelId
 	case "ebay":
@@ -111,6 +97,10 @@ func (d *DiscordProvider) getChannelId(source string) string {
 
 func (d *DiscordProvider) getRoleId(source string) string {
 	switch source {
+	case "skinport", "csfloat", "dmarket", "skinbaron":
+		return d.cfg.SkinMarkets.RoleID
+	case "ozbargain":
+		return d.cfg.OzBargain.RoleID
 	case "cashConverters":
 		return d.cfg.CashConvertersRoleId
 	case "ebay":

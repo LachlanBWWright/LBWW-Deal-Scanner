@@ -86,7 +86,7 @@ func (s *SalvosScanner) Scan(ctx context.Context) ([]notifications.AppNotificati
 			}
 
 			if decision.Type == qry.DecisionTypeNotify && found.TotalPrice != nil {
-				title := fmt.Sprintf("a %s is available for $%.2f at %s", found.Title, *found.TotalPrice, found.CanonicalUrl)
+				title := fmt.Sprintf("$%.2f — %s\n%s", *found.TotalPrice, found.Title, found.CanonicalUrl)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "salvos",

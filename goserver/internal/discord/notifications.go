@@ -65,7 +65,11 @@ func (b *Bot) SendDeal(ctx context.Context, channelId, channelMessage, dmMessage
 	dmMessage = removeMarkdownCodeFences(dmMessage)
 
 	// 1. Fetch parent queryId and send DMs to subscribed users
-	parentQueryId, err := b.getQueryIdByTypeAndKey(ctx, queryType, queryId)
+	var parentQueryId string
+	var err error
+	if queryType != "" && queryId != "" {
+		parentQueryId, err = b.getQueryIdByTypeAndKey(ctx, queryType, queryId)
+	}
 	if err == nil && parentQueryId != "" {
 		userQueries, err := b.dbClient.UserQuery.WithContext(ctx).Where(b.dbClient.UserQuery.QueryId.Eq(parentQueryId)).Find()
 		if err == nil {
@@ -220,7 +224,7 @@ func (b *Bot) SendDeal(ctx context.Context, channelId, channelMessage, dmMessage
 		}
 	}
 
-	_, err = b.session.ChannelMessageSendComplex(channelId, msgData)
+	_, err = b.session.ChannelMessageSendComplex(channelId, msgData, discordgo.WithContext(ctx))
 	return err
 }
 

@@ -3,6 +3,7 @@ package discord
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -314,6 +315,7 @@ func (b *Bot) sendPaginatedCashSearch(
 	input qry.CashConvertersCatalogSearchInput,
 	page int,
 ) {
+
 	itemsPerPage := input.Limit
 	if itemsPerPage < 1 || itemsPerPage > 5 {
 		itemsPerPage = 5
@@ -323,8 +325,8 @@ func (b *Bot) sendPaginatedCashSearch(
 	}
 	totalResults, err := b.dbClient.CountCashConvertersCatalog(ctx, input)
 	if err != nil {
-		content := removeMarkdownCodeFences(fmt.Sprintf("❌ Error searching Cash Converters catalog: %v", err))
-		s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &content})
+		content := cashSearchFailureMessage(err)
+		editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &content})
 		return
 	}
 	totalPages := int((totalResults + int64(itemsPerPage) - 1) / int64(itemsPerPage))
@@ -337,14 +339,14 @@ func (b *Bot) sendPaginatedCashSearch(
 	pageInput.Offset = (page - 1) * itemsPerPage
 	results, err := b.dbClient.SearchCashConvertersCatalog(ctx, pageInput)
 	if err != nil {
-		content := removeMarkdownCodeFences(fmt.Sprintf("❌ Error searching Cash Converters catalog: %v", err))
-		s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &content})
+		content := cashSearchFailureMessage(err)
+		editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &content})
 		return
 	}
 
 	if len(results) == 0 {
 		content := removeMarkdownCodeFences(fmt.Sprintf("🔍 No Cash Converters items matched **%s**.", input.Text))
-		s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &content})
+		editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &content})
 		return
 	}
 
@@ -358,12 +360,7 @@ func (b *Bot) sendPaginatedCashSearch(
 		content = truncateDiscordMessage(content)
 	}
 	components := b.cashSearchPaginationComponents(ctx, input, page, totalPages)
-	if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
-		Content:    &content,
-		Components: &components,
-	}); err != nil {
-		log.Printf("Failed to send paginated Cash Converters search: %v", err)
-	}
+	editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &content, Components: &components})
 }
 
 func (b *Bot) cashSearchPaginationComponents(
@@ -438,4 +435,14 @@ func (b *Bot) cashSearchPaginationComponents(
 			},
 		},
 	}
+}
+
+func cashSearchFailureMessage(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "Cash Converters search exceeded its time limit. Narrow the search or retry shortly."
+	}
+	if errors.Is(err, context.Canceled) {
+		return "Cash Converters search was cancelled."
+	}
+	return removeMarkdownCodeFences(fmt.Sprintf("❌ Error searching Cash Converters catalog: %v", err))
 }

@@ -1,0 +1,30 @@
+<?xml version='1.0' encoding='utf-8'?>
+<rss xmlns:ozb="https://www.ozbargain.com.au" version="2.0">
+  <channel>
+    <title>Sanitised OzBargain metadata fixture</title>
+    <item>
+      <title>Fixture deal 1</title>
+      <link>https://www.ozbargain.com.au/node/1001</link>
+      <category domain="https://www.ozbargain.com.au/cat/books-magazines">Books &amp; Magazines</category>
+      <ozb:meta expiry="2026-12-29T00:00:00+11:00" votes-pos="2" votes-neg="0" url="https://www.fixture-1.example/product" />
+      <pubDate>Sat, 07 Nov 2026 00:38:52 +1100</pubDate>
+    </item>
+    <item>
+      <title>Fixture deal 2</title>
+      <link>https://www.ozbargain.com.au/node/1002</link>
+      <category domain="https://www.ozbargain.com.au/cat/financial">Financial</category>
+      <ozb:meta starting="2026-11-13T00:00:00+11:00" votes-pos="77" votes-neg="0" url="https://www.fixture-2.example/product" />
+      <ozb:title-msg type="upcoming">upcoming</ozb:title-msg>
+      <ozb:title-msg type="longrunning">longrunning</ozb:title-msg>
+      <pubDate>Fri, 06 Nov 2026 18:26:58 +1100</pubDate>
+    </item>
+    <item>
+      <title>Fixture deal 3</title>
+      <link>https://www.ozbargain.com.au/node/1003</link>
+      <category domain="https://www.ozbargain.com.au/cat/dining-takeaway">Dining &amp; Takeaway</category>
+      <ozb:meta expiry="2026-11-06T18:03:00+11:00" votes-pos="5" votes-neg="0" url="https://www.fixture-3.example/product" />
+      <ozb:title-msg type="expired">expired</ozb:title-msg>
+      <pubDate>Fri, 06 Nov 2026 17:52:14 +1100</pubDate>
+    </item>
+  </channel>
+</rss>

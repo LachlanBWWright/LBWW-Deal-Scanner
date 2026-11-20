@@ -338,6 +338,17 @@ jobs:
           COMMAND_PERMISSION_ROLE_ID: ${{ vars.COMMAND_PERMISSION_ROLE_ID }}
           CS_CHANNEL_ID: ${{ vars.CS_CHANNEL_ID }}
           CS_ITEMS: ${{ vars.CS_ITEMS }}
+          SKIN_MARKETS: ${{ vars.SKIN_MARKETS }}
+          SKIN_MARKETS_NOTIFY: ${{ vars.SKIN_MARKETS_NOTIFY }}
+          SKIN_MARKETS_CHANNEL_ID: ${{ vars.SKIN_MARKETS_CHANNEL_ID }}
+          SKIN_MARKETS_ROLE_ID: ${{ vars.SKIN_MARKETS_ROLE_ID }}
+          SKIN_MARKETS_RULES_FILE: ${{ vars.SKIN_MARKETS_RULES_FILE }}
+          SKIN_MARKETS_DATABASE_PATH: ${{ vars.SKIN_MARKETS_DATABASE_PATH }}
+          SKIN_MARKETS_POLL_SECONDS: ${{ vars.SKIN_MARKETS_POLL_SECONDS }}
+          CSFLOAT_API_KEY: ${{ secrets.CSFLOAT_API_KEY }}
+          DMARKET_PUBLIC_KEY: ${{ secrets.DMARKET_PUBLIC_KEY }}
+          DMARKET_PRIVATE_KEY: ${{ secrets.DMARKET_PRIVATE_KEY }}
+          SKINBARON_API_KEY: ${{ secrets.SKINBARON_API_KEY }}
           CS_MARKET_CHANNEL_ID: ${{ vars.CS_MARKET_CHANNEL_ID }}
           CS_MARKET_ROLE_ID: ${{ vars.CS_MARKET_ROLE_ID }}
           CS_ROLE_ID: ${{ vars.CS_ROLE_ID }}
@@ -384,6 +395,9 @@ jobs:
             printf 'COMMAND_PERMISSION_ROLE_ID=%s\n' "${COMMAND_PERMISSION_ROLE_ID}"
             printf 'CS_CHANNEL_ID=%s\n' "${CS_CHANNEL_ID}"
             printf 'CS_ITEMS=%s\n' "${CS_ITEMS:-false}"
+            for key in SKIN_MARKETS SKIN_MARKETS_NOTIFY SKIN_MARKETS_CHANNEL_ID SKIN_MARKETS_ROLE_ID SKIN_MARKETS_RULES_FILE SKIN_MARKETS_DATABASE_PATH SKIN_MARKETS_POLL_SECONDS CSFLOAT_API_KEY DMARKET_PUBLIC_KEY DMARKET_PRIVATE_KEY SKINBARON_API_KEY; do
+              printf '%s=%s\n' "$key" "${!key}"
+            done
             printf 'CS_MARKET_CHANNEL_ID=%s\n' "${CS_MARKET_CHANNEL_ID}"
             printf 'CS_MARKET_ROLE_ID=%s\n' "${CS_MARKET_ROLE_ID}"
             printf 'CS_ROLE_ID=%s\n' "${CS_ROLE_ID}"

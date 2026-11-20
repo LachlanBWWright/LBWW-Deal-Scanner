@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, ref, watch, useId } from "vue";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -24,6 +24,7 @@ const props = defineProps<{
   apiSecret: string;
 }>();
 
+const managerId = useId();
 const editorPanelRef = ref<HTMLElement | null>(null);
 const editorOpen = ref(false);
 const pendingDeleteQuery = ref<QueryItem | null>(null);
@@ -163,8 +164,9 @@ export default {};
       <CardContent class="space-y-4">
         <div class="grid gap-3 md:grid-cols-[minmax(0,1.6fr)_minmax(220px,0.8fr)_auto] md:items-end">
           <div class="space-y-2">
-            <Label>Search queries</Label>
+            <Label :for="`${managerId}-search`">Search queries</Label>
             <Input
+              :id="`${managerId}-search`"
               :value="querySearch"
               type="search"
               placeholder="Search by name, type, url, id..."
@@ -173,8 +175,8 @@ export default {};
           </div>
 
           <div class="space-y-2">
-            <Label>Filter type</Label>
-            <Select :value="filterType" @change="handleFilterInput">
+            <Label :for="`${managerId}-type`">Filter type</Label>
+            <Select :id="`${managerId}-type`" :value="filterType" @change="handleFilterInput">
               <option value="all">All types</option>
               <option
                 v-for="type in supportedQueryTypes"
@@ -212,11 +214,11 @@ export default {};
 
     <teleport to="body">
       <div v-if="editorOpen" class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/70 p-4 backdrop-blur-sm" @click.self="closeEditor">
-        <section ref="editorPanelRef" class="max-h-[86vh] w-full max-w-3xl overflow-auto rounded-2xl border border-border bg-card p-5 shadow-xl" role="dialog" aria-modal="true">
+        <section ref="editorPanelRef" class="max-h-[86vh] w-full max-w-3xl overflow-auto rounded-2xl border border-border bg-card p-5 shadow-xl" role="dialog" aria-modal="true" :aria-labelledby="`${managerId}-editor-title`">
           <div class="mb-4 flex items-start justify-between gap-3">
             <div>
               <p class="text-xs font-semibold uppercase tracking-[0.2em] text-muted-foreground">{{ editingQuery ? "Edit query" : "New query" }}</p>
-              <h3 class="text-lg font-semibold tracking-tight">{{ editingQuery ? "Update saved query" : "Create saved query" }}</h3>
+              <h3 :id="`${managerId}-editor-title`" class="text-lg font-semibold tracking-tight">{{ editingQuery ? "Update saved query" : "Create saved query" }}</h3>
               <p class="text-sm text-muted-foreground">{{ editingQuery ? "Change the rule, then save the updates." : "Pick a source type and define the query." }}</p>
             </div>
             <Button variant="ghost" type="button" title="Close editor" @click="closeEditor">✕</Button>
@@ -251,9 +253,9 @@ export default {};
 
     <teleport to="body">
       <div v-if="pendingDeleteQuery" class="fixed inset-0 z-40 flex items-center justify-center bg-slate-900/70 p-4 backdrop-blur-sm" @click.self="cancelDelete">
-        <section class="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl" role="dialog" aria-modal="true">
+        <section class="w-full max-w-lg rounded-2xl border border-border bg-card p-5 shadow-xl" role="dialog" aria-modal="true" :aria-labelledby="`${managerId}-delete-title`">
           <p class="text-xs font-semibold uppercase tracking-[0.2em] text-muted-foreground">Delete query</p>
-          <h3 class="mt-1 text-lg font-semibold">Delete this saved query?</h3>
+          <h3 :id="`${managerId}-delete-title`" class="mt-1 text-lg font-semibold">Delete this saved query?</h3>
           <p class="mt-2 break-all text-sm text-foreground">
             {{ pendingDeleteQuery.name || pendingDeleteQuery.displayUrl || pendingDeleteQuery.url || pendingDeleteQuery.id }}
           </p>

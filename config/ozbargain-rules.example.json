@@ -1,0 +1,20 @@
+[
+  {
+    "name": "Promising deals everywhere",
+    "trigger": "momentum",
+    "percentile": 90,
+    "min_age_minutes": 1,
+    "max_age_minutes": 120
+  },
+  {
+    "name": "Computing and gaming momentum",
+    "categories": [
+      "Computing",
+      "Gaming"
+    ],
+    "trigger": "momentum",
+    "percentile": 80,
+    "min_age_minutes": 1,
+    "max_age_minutes": 120
+  }
+]

@@ -15,3 +15,6 @@ prisma/test.db
 *.key.pub
 *.pem
 private/
+
+frontend/storybook-static/
+frontend/.storybook/public/mockServiceWorker.js

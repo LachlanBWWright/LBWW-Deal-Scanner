@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, useId } from "vue";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
@@ -21,6 +21,7 @@ const emit = defineEmits<{
   (e: "reset"): void;
 }>();
 
+const formId = useId();
 const isEditing = computed(() => props.editingQuery !== null);
 const title = computed(() => (isEditing.value ? "Update query" : "Create query"));
 const subtitle = computed(() => {
@@ -89,10 +90,10 @@ export default {};
         :key="field.key"
         class="space-y-2"
       >
-        <Label :for="field.key">{{ field.label }}</Label>
+        <Label :for="`${formId}-${field.key}`">{{ field.label }}</Label>
         <select
           v-if="field.type === 'select'"
-          :id="field.key"
+          :id="`${formId}-${field.key}`"
           class="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-sm"
           :value="fieldValue(field.key)"
           @change="onFieldInput(field, $event)"
@@ -103,7 +104,7 @@ export default {};
         </select>
         <Input
           v-else
-          :id="field.key"
+          :id="`${formId}-${field.key}`"
           :type="field.type"
           :value="fieldValue(field.key)"
           :placeholder="field.key === 'displayUrl' ? 'Optional' : ''"
@@ -113,8 +114,8 @@ export default {};
     </div>
 
     <div class="flex items-center gap-2 rounded-md border border-border/60 bg-muted/40 px-3 py-2">
-      <Checkbox :model-value="props.form.dmOnly" @update:model-value="updateDmOnly" />
-      <Label>Send notifications as DM only</Label>
+      <Checkbox :id="`${formId}-dm`" :model-value="props.form.dmOnly" @update:model-value="updateDmOnly" />
+      <Label :for="`${formId}-dm`">Send notifications as DM only</Label>
     </div>
 
     <div class="flex flex-wrap gap-2">

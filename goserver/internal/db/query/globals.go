@@ -78,3 +78,13 @@ func (q *Query) SeedGlobals(ctx context.Context, cfg *config.Config) error {
 
 	return q.UpdateGlobals(ctx, g)
 }
+
+// GetGlobalsFresh is used at authorization boundaries, where stale role settings
+// or a failed database read must not grant access through the process cache.
+func (q *Query) GetGlobalsFresh(ctx context.Context) (*models.Globals, error) {
+	g, err := q.Globals.WithContext(ctx).First()
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return g, err
+}

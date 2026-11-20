@@ -1,0 +1,30 @@
+[
+  {
+    "id": "redline-usd",
+    "markets": ["skinport", "csfloat", "dmarket"],
+    "marketHashName": "AK-47 | Redline (Field-Tested)",
+    "currency": "USD",
+    "maxPriceMinor": 2000,
+    "maxFloat": 0.20,
+    "purchaseFeeBps": 0,
+    "notifyExisting": false
+  },
+  {
+    "id": "redline-eur",
+    "markets": ["skinbaron"],
+    "marketHashName": "AK-47 | Redline (Field-Tested)",
+    "currency": "EUR",
+    "maxPriceMinor": 1800,
+    "maxFloat": 0.20
+  },
+  {
+    "id": "glove-case-relative",
+    "markets": ["skinport"],
+    "marketHashName": "Glove Case",
+    "currency": "AUD",
+    "minDiscountPercent": 15,
+    "minSales7Days": 50,
+    "purchaseFeeBps": 0,
+    "purchaseFixedFeeMinor": 0
+  }
+]

@@ -322,13 +322,25 @@ func TestEnqueueAndProcessDetailJobs(t *testing.T) {
 		t.Fatalf("CompleteCashConvertersDetailJob: %v", err)
 	}
 
-	var reloadedJob models.CashConvertersDetailJob
-	if err := q.db.Where("id = ?", job.ID).First(&reloadedJob).Error; err != nil {
-		t.Fatalf("reload completed job: %v", err)
+	var oldCount int64
+	if err := q.db.Model(&models.CashConvertersDetailJob{}).Where("id = ?", job.ID).Count(&oldCount).Error; err != nil {
+		t.Fatal(err)
 	}
-	if reloadedJob.CompletedAt == nil {
-		t.Errorf("expected job to be completed")
+	if oldCount != 0 {
+		t.Fatal("completed task retained a historical row")
 	}
+	var meta models.CashConvertersListingMeta
+	if err := q.db.Where("listingId = ?", listingID).First(&meta).Error; err != nil {
+		t.Fatal(err)
+	}
+	if meta.DetailStagesDone != 1 {
+		t.Fatalf("receipt bits=%d", meta.DetailStagesDone)
+	}
+	next, err := q.ListDueCashConvertersDetailJobs(ctx, 10, now.Add(5*time.Minute))
+	if err != nil || len(next) != 1 || next[0].Stage != "plus_5m" {
+		t.Fatalf("next stage: %v %v", next, err)
+	}
+
 }
 
 func TestDueDetailJobsPrioritizeInitialCatalogEnrichment(t *testing.T) {
@@ -635,8 +647,8 @@ func TestCashConvertersBatchDiscoverySchedulesOnlyNewListings(t *testing.T) {
 	if len(created.NewListingIDs) != 81 || len(created.ListingIDs) != 81 || reads != 6 {
 		t.Fatalf("expected 81 unique listings and two reads per batch, got new=%d ids=%d reads=%d", len(created.NewListingIDs), len(created.ListingIDs), reads)
 	}
-	if jobWrites != 11 {
-		t.Fatalf("expected 11 job batches for 405 jobs, got %d", jobWrites)
+	if jobWrites > 3 {
+		t.Fatalf("expected bounded batch inserts for 81 pending jobs, got %d", jobWrites)
 	}
 	reads, jobWrites = 0, 0
 	seenAt := now.Add(time.Minute)
@@ -657,7 +669,7 @@ func TestCashConvertersBatchDiscoverySchedulesOnlyNewListings(t *testing.T) {
 	if err := q.db.Model(&models.CashConvertersDetailJob{}).Count(&jobs).Error; err != nil {
 		t.Fatal(err)
 	}
-	if observations != 81 || jobs != 405 {
+	if observations != 81 || jobs != 81 {
 		t.Fatalf("unexpected observations=%d jobs=%d", observations, jobs)
 	}
 	var doc models.CashConvertersSearchDoc

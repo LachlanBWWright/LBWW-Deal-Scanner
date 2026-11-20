@@ -75,7 +75,7 @@ func (e *EbayScanner) Scan(ctx context.Context) ([]notifications.AppNotification
 			}
 
 			if decision.Type == qry.DecisionTypeNotify && found.TotalPrice != nil {
-				title := fmt.Sprintf("a %s priced at $%.2f is available at %s", found.Title, *found.TotalPrice, found.CanonicalUrl)
+				title := fmt.Sprintf("$%.2f — %s\n%s", *found.TotalPrice, found.Title, found.CanonicalUrl)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "ebay",

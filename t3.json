@@ -1,0 +1,78 @@
+{
+  "$schema": "https://t3.codes/schema/t3.json",
+  "defaultThreadEnvMode": "local",
+  "scripts": [
+    {
+      "name": "Install frontend dependencies",
+      "command": "pnpm --dir frontend install --frozen-lockfile",
+      "icon": "configure",
+      "runOnWorktreeCreate": true
+    },
+    {
+      "name": "Vue \u2192 live VM",
+      "command": "./scripts/dev-dealvm.sh",
+      "icon": "play",
+      "previewUrl": "http://127.0.0.1:5173",
+      "autoOpenPreview": true
+    },
+    {
+      "name": "Vue (frontend only)",
+      "command": "pnpm --dir frontend run dev --host 127.0.0.1 --port 5174 --strictPort",
+      "icon": "play",
+      "previewUrl": "http://127.0.0.1:5174",
+      "autoOpenPreview": true
+    },
+    {
+      "name": "Storybook",
+      "command": "pnpm --dir frontend run storybook",
+      "icon": "play",
+      "previewUrl": "http://127.0.0.1:6010",
+      "autoOpenPreview": true
+    },
+    {
+      "name": "Build Storybook",
+      "command": "pnpm --dir frontend run build-storybook",
+      "icon": "build"
+    },
+    {
+      "name": "Local frontend + Go",
+      "command": "./scripts/dev.sh",
+      "icon": "play"
+    },
+    {
+      "name": "Frontend checks",
+      "command": "pnpm --dir frontend run typecheck && pnpm --dir frontend run lint && pnpm --dir frontend run build",
+      "icon": "lint"
+    },
+    {
+      "name": "Preview OzBargain rules",
+      "command": "go -C goserver run ./cmd/ozbargain-preview",
+      "icon": "play"
+    },
+    {
+      "name": "Test live OzBargain RSS",
+      "command": "OZBARGAIN_LIVE_TEST=1 go -C goserver test ./internal/ozbargain -run '^TestLiveRSS$' -count=1 -v",
+      "icon": "test"
+    },
+    {
+      "name": "Go tests",
+      "command": "./scripts/test.sh",
+      "icon": "test"
+    },
+    {
+      "name": "Verify all",
+      "command": "./scripts/verify.sh",
+      "icon": "test"
+    },
+    {
+      "name": "Deployment prerequisites",
+      "command": "./scripts/deploy-dealvm.sh --check",
+      "icon": "configure"
+    },
+    {
+      "name": "Deploy VM",
+      "command": "./scripts/deploy-dealvm.sh",
+      "icon": "build"
+    }
+  ]
+}

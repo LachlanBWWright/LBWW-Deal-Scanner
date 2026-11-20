@@ -288,8 +288,10 @@ func (s *CashConvertersScanner) Scan(ctx context.Context) ([]notifications.AppNo
 		}
 	}
 
-	// 3. Handle missing items after completed sweep
-	if justCompletedSweep {
+	// 3. Resume bounded missing-item marking after the latest completed sweep.
+	// Discovery checkpoints the sweep before detail work; retries must not depend
+	// on completing that sweep in this invocation (a previous pass may time out).
+	if state.CurrentSweepID > 1 {
 		if err := s.dbClient.MarkCashConvertersMissingCandidates(ctx, state.CurrentSweepID-1, now); err != nil {
 			log.Printf("Cash Converters missing mark failed: %v", err)
 		}

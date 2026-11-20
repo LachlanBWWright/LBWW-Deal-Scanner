@@ -136,7 +136,7 @@ func (s *CsTradeScanner) Scan(ctx context.Context) ([]notifications.AppNotificat
 			}
 
 			if decision.Type == qry.DecisionTypeNotify {
-				title := fmt.Sprintf("a %s with a float of %.5f is available for $%.2f USD at: https://cs.trade/", item.MarketHashName, item.Wear, item.Price)
+				title := fmt.Sprintf("$%.2f USD — %s; float %.5f\nhttps://cs.trade/", item.Price, item.MarketHashName, item.Wear)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "csTrade",
@@ -308,7 +308,7 @@ func (s *LootFarmScanner) Scan(ctx context.Context) ([]notifications.AppNotifica
 			}
 
 			if decision.Type == qry.DecisionTypeNotify {
-				title := fmt.Sprintf("a %s with a float of %.5f is available for $%.2f USD at: https://loot.farm/", matchItem.skinName, matchItem.itemFloat, matchItem.price)
+				title := fmt.Sprintf("$%.2f USD — %s; float %.5f\nhttps://loot.farm/", matchItem.price, matchItem.skinName, matchItem.itemFloat)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "lootFarm",
@@ -488,7 +488,7 @@ func (s *TradeItScanner) Scan(ctx context.Context) ([]notifications.AppNotificat
 			}
 
 			if decision.Type == qry.DecisionTypeNotify {
-				title := fmt.Sprintf("a %s with a float of %.5f is available for $%.2f USD at: https://tradeit.gg/csgo/trade", matchItem.name, matchItem.bestFloat, matchItem.price)
+				title := fmt.Sprintf("$%.2f USD — %s; float %.5f\nhttps://tradeit.gg/csgo/trade", matchItem.price, matchItem.name, matchItem.bestFloat)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "tradeIt",

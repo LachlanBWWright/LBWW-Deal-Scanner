@@ -55,7 +55,7 @@ type ListingEvaluationCache struct {
 func (q *Query) PersistListingObservation(ctx context.Context, listing DiscoveredListing, observedAt time.Time) (string, error) {
 	listingId := StableListingId(listing.Source, listing.CanonicalUrl)
 
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existingListing, err := tx.Listing.WithContext(ctx).Where(tx.Listing.ID.Eq(listingId)).First()
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			lst := models.Listing{
@@ -200,7 +200,7 @@ func (q *Query) LoadListingEvaluationCache(
 }
 
 func (q *Query) UpsertQueryListingState(ctx context.Context, state *models.QueryListingState) error {
-	return q.QueryListingState.WithContext(ctx).Save(state)
+	return q.db.WithContext(ctx).Omit("Query", "Listing").Clauses(clause.OnConflict{UpdateAll: true}).Create(state).Error
 }
 
 func (q *Query) UpsertQueryListingStateIfChanged(

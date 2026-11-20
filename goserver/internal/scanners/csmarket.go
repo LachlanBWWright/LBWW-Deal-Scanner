@@ -176,7 +176,7 @@ func (s *CsMarketScanner) processCsMarketListings(ctx context.Context, item mode
 			}
 
 			if itemInfo.ItemInfo.FloatValue < item.MaxFloat && price <= item.MaxPrice {
-				title := fmt.Sprintf("a %s with float %.5f is available for $%.2f USD at: %s", itemInfo.ItemInfo.FullItemName, itemInfo.ItemInfo.FloatValue, price, item.DisplayUrl)
+				title := fmt.Sprintf("$%.2f USD — %s; float %.5f\n%s", price, itemInfo.ItemInfo.FullItemName, itemInfo.ItemInfo.FloatValue, item.DisplayUrl)
 				*notifs = append(*notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "steamMarket",

@@ -19,12 +19,14 @@ const (
 )
 
 type Bot struct {
-	cfg          *config.Config
-	dbClient     *query.Query
-	stateManager *runtime.StateManager
-	session      *discordgo.Session
-	agentMu      sync.Mutex
-	agentPending map[string]pendingAgentImport
+	cfg              *config.Config
+	dbClient         *query.Query
+	stateManager     *runtime.StateManager
+	session          *discordgo.Session
+	evidenceSnapshot *query.EvidenceSnapshot
+	agentExportMu    sync.Mutex
+	agentMu          sync.Mutex
+	agentPending     map[string]pendingAgentImport
 }
 
 func NewBot(cfg *config.Config, dbClient *query.Query, stateManager *runtime.StateManager) *Bot {
@@ -34,6 +36,9 @@ func NewBot(cfg *config.Config, dbClient *query.Query, stateManager *runtime.Sta
 		stateManager: stateManager,
 	}
 }
+
+// SetEvidenceSnapshot is configured before Start; request handlers only read it.
+func (b *Bot) SetEvidenceSnapshot(snapshot *query.EvidenceSnapshot) { b.evidenceSnapshot = snapshot }
 
 func (b *Bot) Start(ctx context.Context) error {
 	if b.cfg.DiscordToken == "" || b.cfg.BotClientId == "" || b.cfg.DiscordGuildId == "" {

@@ -11,6 +11,7 @@ import (
 	"dealscanner/internal/models"
 	"dealscanner/internal/notifications"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 type CashConvertersFilterMatcher struct {
@@ -244,7 +245,7 @@ func (s *CashConvertersScanner) evaluateChangedListings(
 					img = *doc.ImageURL
 				}
 
-				titleMsg := fmt.Sprintf("a %s for $%.2f is available at %s", doc.Title, totalPrice, doc.CanonicalURL)
+				titleMsg := fmt.Sprintf("$%.2f — %s\n%s", totalPrice, doc.Title, doc.CanonicalURL)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "cashConverters",
@@ -259,7 +260,7 @@ func (s *CashConvertersScanner) evaluateChangedListings(
 				})
 			}
 
-			if err := db.Save(&state).Error; err != nil {
+			if err := db.Omit("Query", "Listing").Clauses(clause.OnConflict{UpdateAll: true}).Create(&state).Error; err != nil {
 				return nil, fmt.Errorf("save Cash Converters query listing state: %w", err)
 			}
 		}

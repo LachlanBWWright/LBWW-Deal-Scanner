@@ -30,6 +30,11 @@ go -C goserver run cmd/reset-db/main.go
 
 ## Docker / VM deployment
 
+For the existing `dealvm` native/systemd installation, use
+`./scripts/deploy-dealvm.sh --check` followed by `./scripts/deploy-dealvm.sh`.
+See [SSH redeployment instructions](scripts/README.md#ssh-redeployment-to-dealvm).
+The Docker/Oracle workflow below is a separate deployment path.
+
 The root `Dockerfile` builds the Vue control panel and the Go server into a single container. The Go server serves the built Vue assets from `/app/frontend/dist`, so one Cloud Run service is enough for the API and site.
 
 Build and run locally:
@@ -70,3 +75,6 @@ sudo systemctl enable --now docker
 The CI deployment creates `/opt/dealscanner`, constructs `app.env` from individual GitHub secrets and variables, and authenticates to GitHub Container Registry with the workflow's short-lived `GITHUB_TOKEN`. Required application secrets are `API_SECRET`, `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`, and `DISCORD_TOKEN`. Scanner flags, Discord IDs, channel IDs, and role IDs are configured as GitHub repository or environment variables.
 
 Manual deploys can be triggered from GitHub Actions with the `Deploy Oracle VM` workflow. Pushes to `master` deploy automatically after the image is built and pushed.
+
+CS2 market watches support Skinport, CSFloat, DMarket and SkinBaron. See
+[setup, watch rules and API credentials](goserver/internal/skinmarkets/README.md).

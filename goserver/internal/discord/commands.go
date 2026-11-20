@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	qry "dealscanner/internal/db/query"
 	"dealscanner/internal/models"
@@ -54,7 +55,9 @@ func (b *Bot) registerCommands() {
 		{Name: "agentprompt", Description: "Prepare a copy-and-paste prompt with current query data", Options: agentPromptOptions()},
 		{Name: "agentexport", Description: "Export queries and recent state as JSON", Options: agentContextOptions()},
 		{Name: "querysummary", Description: "Summarize recent query listing states", Options: agentContextOptions()},
-		{Name: "agentimport", Description: "Preview agent JSON before applying it", Options: []*discordgo.ApplicationCommandOption{{Type: discordgo.ApplicationCommandOptionString, Name: "json", Description: "Paste agent changes JSON", Required: true}}},
+		{Name: "agentimport", Description: "Preview agent JSON before applying it", Options: []*discordgo.ApplicationCommandOption{{Type: discordgo.ApplicationCommandOptionString, Name: "json", Description: "Paste agent changes JSON"}, {Type: discordgo.ApplicationCommandOptionAttachment, Name: "file", Description: "JSON changes file (maximum 256 KiB)"}}},
+		{Name: "agentaudit", Description: "Download your applied batch audit", Options: []*discordgo.ApplicationCommandOption{{Type: discordgo.ApplicationCommandOptionString, Name: "receipt", Description: "Applied batch receipt token", Required: true}}},
+		{Name: "agentundo", Description: "Preview guarded reversal of your applied batch", Options: []*discordgo.ApplicationCommandOption{{Type: discordgo.ApplicationCommandOptionString, Name: "receipt", Description: "Applied batch receipt token", Required: true}}},
 		{Name: "agentapply", Description: "Apply your previously previewed agent changes", Options: []*discordgo.ApplicationCommandOption{{Type: discordgo.ApplicationCommandOptionString, Name: "token", Description: "Preview token", Required: true}}},
 		// eBay
 		{Name: "createebayquery", Description: "Creates a saved query for eBay", Options: []*discordgo.ApplicationCommandOption{
@@ -220,30 +223,6 @@ func (b *Bot) handleCommand(s *discordgo.Session, i *discordgo.InteractionCreate
 	data := i.ApplicationCommandData()
 	ctx := context.Background()
 
-	// 1. Verify Command Permission Role ID
-	globals, err := b.dbClient.GetGlobals(ctx)
-	if err == nil && globals != nil && globals.CommandPermissionRoleId != "" {
-		hasRole := false
-		if i.Member != nil {
-			for _, roleID := range i.Member.Roles {
-				if roleID == globals.CommandPermissionRoleId {
-					hasRole = true
-					break
-				}
-			}
-		}
-		if !hasRole {
-			s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-				Type: discordgo.InteractionResponseChannelMessageWithSource,
-				Data: &discordgo.InteractionResponseData{
-					Content: "❌ You do not have permission to execute command mutations.",
-					Flags:   discordgo.MessageFlagsEphemeral,
-				},
-			})
-			return
-		}
-	}
-
 	options := make(map[string]*discordgo.ApplicationCommandInteractionDataOption)
 	for _, opt := range data.Options {
 		options[opt.Name] = opt
@@ -254,11 +233,24 @@ func (b *Bot) handleCommand(s *discordgo.Session, i *discordgo.InteractionCreate
 		responseFlags = discordgo.MessageFlagsEphemeral
 	}
 
-	// Defer reply
-	s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+	// Acknowledge before database access: Discord expires unacknowledged
+	// interactions after three seconds, even if authorization is still waiting.
+	ackCtx, cancelAck := context.WithTimeout(ctx, 3*time.Second)
+	ackErr := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
 		Type: discordgo.InteractionResponseDeferredChannelMessageWithSource,
 		Data: &discordgo.InteractionResponseData{Flags: responseFlags},
-	})
+	}, discordgo.WithContext(ackCtx))
+	cancelAck()
+	if ackErr != nil {
+		log.Printf("Could not acknowledge command %s: %v", data.Name, ackErr)
+		return
+	}
+	authErr := b.authorizeCommand(ctx, i.Member)
+	if authErr != nil {
+		content := authErr.Error()
+		editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &content})
+		return
+	}
 
 	var responseContent string
 
@@ -266,7 +258,7 @@ func (b *Bot) handleCommand(s *discordgo.Session, i *discordgo.InteractionCreate
 	case "agentprompts", "agentprompt", "agentexport", "querysummary":
 		b.handleAgentCommand(ctx, s, i, data.Name, options)
 		return
-	case "agentimport", "agentapply":
+	case "agentimport", "agentapply", "agentaudit", "agentundo":
 		b.handleAgentImport(ctx, s, i, data.Name, options)
 		return
 	// eBay

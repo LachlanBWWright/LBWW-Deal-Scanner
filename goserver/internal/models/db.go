@@ -31,7 +31,11 @@ func Open(connStr string, tursoAuthToken string) (*gorm.DB, error) {
 }
 
 func openLocalSQLite(connStr string) (*gorm.DB, error) {
-	sqlDB, err := sql.Open("sqlite3", connStr)
+	dsn, err := localSQLiteDSN(connStr)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open local SQLite database: %w", err)
 	}
@@ -43,7 +47,7 @@ func openLocalSQLite(connStr string) (*gorm.DB, error) {
 	sqlDB.SetMaxOpenConns(4)
 	sqlDB.SetMaxIdleConns(4)
 
-	if err := configureLocalSQLite(sqlDB); err != nil {
+	if err := pingLocalSQLite(sqlDB); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
@@ -51,21 +55,36 @@ func openLocalSQLite(connStr string) (*gorm.DB, error) {
 	return openGormAndMigrate(sqlDB, "local SQLite")
 }
 
-func configureLocalSQLite(sqlDB *sql.DB) error {
+// localSQLiteDSN applies connection-local settings through the driver, not a
+// one-time PRAGMA on an arbitrary pooled connection. Immediate transactions
+// reserve the writer before reading, avoiding SQLITE_BUSY_SNAPSHOT on upgrade.
+func localSQLiteDSN(connStr string) (string, error) {
+	parsed, err := url.Parse(connStr)
+	if err != nil {
+		return "", fmt.Errorf("parse local SQLite URL: %w", err)
+	}
+	parameters, err := url.ParseQuery(parsed.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("parse local SQLite parameters: %w", err)
+	}
+	for _, alias := range []string{"_fk", "_timeout", "_journal", "_sync"} {
+		parameters.Del(alias)
+	}
+	parameters.Set("_foreign_keys", "on")
+	parameters.Set("_journal_mode", "WAL")
+	parameters.Set("_busy_timeout", "5000")
+	parameters.Set("_synchronous", "NORMAL")
+	parameters.Set("_txlock", "immediate")
+	parsed.RawQuery = parameters.Encode()
+	return parsed.String(), nil
+}
+
+func pingLocalSQLite(sqlDB *sql.DB) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	for _, pragma := range []string{
-		"PRAGMA foreign_keys = ON",
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA synchronous = NORMAL",
-	} {
-		if _, err := sqlDB.ExecContext(ctx, pragma); err != nil {
-			return fmt.Errorf("configure local SQLite with %q: %w", pragma, err)
-		}
+	if err := sqlDB.PingContext(ctx); err != nil {
+		return fmt.Errorf("connect local SQLite: %w", err)
 	}
-
 	return nil
 }
 
@@ -110,8 +129,29 @@ func openGormAndMigrate(sqlDB *sql.DB, backend string) (*gorm.DB, error) {
 		sqlDB.Close()
 		return nil, fmt.Errorf("failed to migrate Cash Converters filters: %w", err)
 	}
+	if db.Migrator().HasTable(&CashConvertersDetailJob{}) && !db.Migrator().HasIndex(&CashConvertersDetailJob{}, "idx_cc_pending_listing") {
+		var duplicates bool
+		if err := db.Raw("SELECT EXISTS(SELECT 1 FROM CashConvertersDetailJob LIMIT 1)").Scan(&duplicates).Error; err != nil {
+			sqlDB.Close()
+			return nil, err
+		}
+		if duplicates {
+			sqlDB.Close()
+			return nil, fmt.Errorf("legacy detail queue requires explicit compact-storage migration before startup; no automatic bulk migration was attempted")
+		}
+	}
+	// SQLite validates trigger references while rebuilding tables. Reinstall
+	// bounded-evidence triggers only after the schema migration is complete.
+	for _, name := range []string{"listing_catalog_cleanup", "compact_rejected_insert", "compact_rejected_update", "compact_sample_matched_insert", "compact_sample_matched_update"} {
+		if err := db.Exec("DROP TRIGGER IF EXISTS " + name).Error; err != nil {
+			sqlDB.Close()
+			return nil, err
+		}
+	}
 	err = db.AutoMigrate(
 		&SearchQuery{},
+		&AppliedQueryBatch{},
+		&ScannerDailyCoverage{},
 		&UserQuery{},
 		&CashConverters{},
 		&CashConvertersFilter{},
@@ -125,6 +165,8 @@ func openGormAndMigrate(sqlDB *sql.DB, backend string) (*gorm.DB, error) {
 		&Listing{},
 		&ListingObservation{},
 		&QueryListingState{},
+		&QueryEvaluationDaily{},
+		&QueryEvaluationSample{},
 		&ScannerRuntimeState{},
 		&ActionRegistry{},
 		&TtlItem{},
@@ -149,20 +191,24 @@ func openGormAndMigrate(sqlDB *sql.DB, backend string) (*gorm.DB, error) {
 		return nil, fmt.Errorf("failed to migrate Cash Converters search index: %w", err)
 	}
 
+	if err := migrateListingCatalogCleanup(db); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
 func migrateCashConvertersSearch(db *gorm.DB) error {
-	var documentCount int64
-	if err := db.Model(&CashConvertersSearchDoc{}).Count(&documentCount).Error; err != nil {
-		return fmt.Errorf("count Cash Converters search documents: %w", err)
+	var hasDocuments bool
+	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM CashConvertersSearchDoc LIMIT 1)").Scan(&hasDocuments).Error; err != nil {
+		return fmt.Errorf("check Cash Converters search documents: %w", err)
 	}
 
 	// Backfill is a one-time migration. Running the INSERT OR IGNORE against the
 	// complete listings table on every process start makes a large local SQLite
 	// database appear unavailable while it scans millions of rows and grows the
 	// WAL. Once documents exist, normal writes keep them current.
-	if documentCount == 0 {
+	if !hasDocuments {
 		backfillSQL := `
 		INSERT OR IGNORE INTO CashConvertersSearchDoc (
 			listingId, title, description, canonicalUrl, imageUrl, totalPrice,
@@ -207,8 +253,6 @@ func migrateCashConvertersSearch(db *gorm.DB) error {
 		"CREATE INDEX IF NOT EXISTS idx_cc_search_available_price ON CashConvertersSearchDoc(availability, sourceStatus, totalPrice)",
 		"CREATE INDEX IF NOT EXISTS idx_cc_meta_missing_due ON CashConvertersListingMeta(sourceStatus, missingVerifiedAt, missingVerificationCount, updatedAt)",
 		"CREATE INDEX IF NOT EXISTS idx_cc_observation_latest ON ListingObservation(listingId, observedAt DESC)",
-		"CREATE UNIQUE INDEX IF NOT EXISTS idx_cc_detail_stage ON CashConvertersDetailJob(listingId, stage)",
-		"CREATE INDEX IF NOT EXISTS idx_cc_detail_queue_priority ON CashConvertersDetailJob(completedAt, priority DESC, dueAt)",
 	} {
 		if err := db.Exec(indexSQL).Error; err != nil {
 			return fmt.Errorf("create Cash Converters index: %w", err)

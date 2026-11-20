@@ -4,8 +4,10 @@ import type { paths } from "./schema.d.ts";
 
 const secretStorageKey = "dealscannerApiSecret";
 const hostStorageKey = "dealscannerApiHost";
-const defaultSecret = import.meta.env.VITE_API_SECRET?.trim() ?? "";
-const defaultHost = import.meta.env.VITE_API_HOST?.trim() ?? "";
+export const isVmDevelopment: boolean = import.meta.env.DEV && import.meta.env.VITE_VM_DEV === "true";
+
+const defaultSecret = isVmDevelopment ? "" : (import.meta.env.VITE_API_SECRET?.trim() ?? "");
+const defaultHost = isVmDevelopment ? "" : (import.meta.env.VITE_API_HOST?.trim() ?? "");
 
 export const apiClient = createClient<paths>({
   baseUrl: defaultHost,
@@ -17,7 +19,8 @@ export function getApiClient() {
   });
 }
 
-export function getApiSecret() {
+export function getApiSecret(): string {
+  if (isVmDevelopment) return "";
   const stored = localStorage.getItem(secretStorageKey);
   if (stored && stored.trim().length > 0) {
     return stored;
@@ -29,7 +32,8 @@ export function setApiSecret(secret: string) {
   localStorage.setItem(secretStorageKey, secret);
 }
 
-export function getApiHost() {
+export function getApiHost(): string {
+  if (isVmDevelopment) return "";
   const stored = localStorage.getItem(hostStorageKey);
   if (stored && stored.trim().length > 0) {
     return stored;

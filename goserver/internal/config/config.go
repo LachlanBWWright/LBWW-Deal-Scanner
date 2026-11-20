@@ -7,7 +7,40 @@ import (
 	"strings"
 )
 
+type OzBargainConfig struct {
+	RulesFile       string
+	Enabled         bool
+	Notify          bool
+	ChannelID       string
+	RoleID          string
+	DatabasePath    string
+	IntervalSeconds int
+	FeedPages       int
+	Percentile      int
+	MinSamples      int
+	MaxAgeMinutes   int
+	HistoryDays     int
+	Categories      []string
+	ExcludedStores  []string
+}
+
+type SkinMarketsConfig struct {
+	Enabled           []string
+	RulesFile         string
+	DatabasePath      string
+	Notify            bool
+	ChannelID         string
+	RoleID            string
+	PollSeconds       int
+	CSFloatKey        string
+	DMarketPublicKey  string
+	DMarketPrivateKey string
+	SkinBaronKey      string
+}
+
 type Config struct {
+	SkinMarkets              SkinMarketsConfig
+	OzBargain                OzBargainConfig
 	ApiHost                  string
 	ApiPort                  int
 	ApiSecret                string
@@ -113,11 +146,36 @@ func getEnvInt(key string, defaultValue int) int {
 	return parsed
 }
 
+func getEnvList(key string) []string {
+	var values []string
+	for _, value := range strings.Split(os.Getenv(key), ",") {
+		if value = strings.TrimSpace(value); value != "" {
+			values = append(values, value)
+		}
+	}
+	return values
+}
+
 func LoadConfig() *Config {
 	// Load the single project-level environment file.
 	LoadEnv(".env")
 
 	return &Config{
+		SkinMarkets: SkinMarketsConfig{
+			Enabled: getEnvList("SKIN_MARKETS"), RulesFile: os.Getenv("SKIN_MARKETS_RULES_FILE"), DatabasePath: os.Getenv("SKIN_MARKETS_DATABASE_PATH"),
+			Notify: getEnvBool("SKIN_MARKETS_NOTIFY", false), ChannelID: getEnv("SKIN_MARKETS_CHANNEL_ID", getEnv("CS_MARKET_CHANNEL_ID", os.Getenv("CS_CHANNEL_ID"))),
+			RoleID: getEnv("SKIN_MARKETS_ROLE_ID", getEnv("CS_MARKET_ROLE_ID", os.Getenv("CS_ROLE_ID"))), PollSeconds: getEnvInt("SKIN_MARKETS_POLL_SECONDS", 60),
+			CSFloatKey: os.Getenv("CSFLOAT_API_KEY"), DMarketPublicKey: os.Getenv("DMARKET_PUBLIC_KEY"), DMarketPrivateKey: os.Getenv("DMARKET_PRIVATE_KEY"), SkinBaronKey: os.Getenv("SKINBARON_API_KEY"),
+		},
+		OzBargain: OzBargainConfig{
+			RulesFile: os.Getenv("OZBARGAIN_RULES_FILE"),
+			Enabled:   getEnvBool("OZBARGAIN", false), Notify: getEnvBool("OZBARGAIN_NOTIFY", false),
+			ChannelID: os.Getenv("OZBARGAIN_CHANNEL_ID"), RoleID: os.Getenv("OZBARGAIN_ROLE_ID"), DatabasePath: os.Getenv("OZBARGAIN_DATABASE_PATH"),
+			IntervalSeconds: getEnvInt("OZBARGAIN_POLL_SECONDS", 60), FeedPages: getEnvInt("OZBARGAIN_FEED_PAGES", 3),
+			Percentile: getEnvInt("OZBARGAIN_PERCENTILE", 90), MinSamples: getEnvInt("OZBARGAIN_MIN_SAMPLES", 20),
+			MaxAgeMinutes: getEnvInt("OZBARGAIN_MAX_AGE_MINUTES", 1440), HistoryDays: getEnvInt("OZBARGAIN_HISTORY_DAYS", 28),
+			Categories: getEnvList("OZBARGAIN_CATEGORIES"), ExcludedStores: getEnvList("OZBARGAIN_EXCLUDED_STORES"),
+		},
 		ApiHost:                  getEnv("API_HOST", "0.0.0.0"),
 		ApiPort:                  getEnvInt("API_PORT", getEnvInt("PORT", 3000)),
 		ApiSecret:                os.Getenv("API_SECRET"),

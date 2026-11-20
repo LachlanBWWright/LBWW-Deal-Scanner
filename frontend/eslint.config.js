@@ -7,7 +7,7 @@ import globals from "globals";
 
 export default [
   {
-    ignores: ["dist", "node_modules"],
+    ignores: ["dist", "storybook-static", ".storybook/public", "node_modules"],
   },
   js.configs.recommended,
   ...tseslint.configs.strict,

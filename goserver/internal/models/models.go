@@ -254,7 +254,7 @@ func (Listing) TableName() string {
 
 type ListingObservation struct {
 	ID           string    `gorm:"primaryKey;column:id"`
-	ListingId    string    `gorm:"column:listingId;index"`
+	ListingId    string    `gorm:"column:listingId"`
 	Source       string    `gorm:"column:source"`
 	ObservedAt   time.Time `gorm:"column:observedAt;index"`
 	Price        *float64  `gorm:"column:price"`
@@ -272,17 +272,17 @@ func (ListingObservation) TableName() string {
 }
 
 type QueryListingState struct {
-	QueryId                string                  `gorm:"primaryKey;column:queryId"`
+	QueryId                string                  `gorm:"primaryKey;column:queryId;index:idx_query_evidence,priority:1"`
 	Query                  SearchQuery             `gorm:"foreignKey:QueryId;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
-	ListingId              string                  `gorm:"primaryKey;column:listingId;index"`
+	ListingId              string                  `gorm:"primaryKey;column:listingId;index;index:idx_query_evidence,priority:3"`
 	Listing                Listing                 `gorm:"foreignKey:ListingId;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
 	Source                 string                  `gorm:"column:source"`
-	Status                 QueryListingStateStatus `gorm:"column:status"`
-	LastEvaluatedAt        time.Time               `gorm:"column:lastEvaluatedAt;index"`
+	Status                 QueryListingStateStatus `gorm:"column:status;index:idx_query_evidence,priority:6"`
+	LastEvaluatedAt        time.Time               `gorm:"column:lastEvaluatedAt;index;index:idx_query_evidence,priority:2,sort:desc;index:idx_state_retention,priority:1"`
 	FirstMatchedAt         *time.Time              `gorm:"column:firstMatchedAt"`
 	LastMatchedAt          *time.Time              `gorm:"column:lastMatchedAt"`
-	LastRejectedReason     *string                 `gorm:"column:lastRejectedReason"`
-	LastNotifiedAt         *time.Time              `gorm:"column:lastNotifiedAt;index"`
+	LastRejectedReason     *string                 `gorm:"column:lastRejectedReason;index:idx_query_evidence,priority:5"`
+	LastNotifiedAt         *time.Time              `gorm:"column:lastNotifiedAt;index;index:idx_query_evidence,priority:4;index:idx_state_retention,priority:2"`
 	LastNotifiedTotalPrice *float64                `gorm:"column:lastNotifiedTotalPrice"`
 	LowestObservedPrice    *float64                `gorm:"column:lowestObservedPrice"`
 }
@@ -358,21 +358,23 @@ func (CashConvertersScanState) TableName() string {
 }
 
 type CashConvertersListingMeta struct {
-	ListingID                string     `gorm:"primaryKey;column:listingId"`
+	DetailStagesDone         int        `gorm:"column:detailStagesDone;not null;default:0;index:idx_cc_detail_backlog,priority:1"`
+	DetailPriority           int        `gorm:"column:detailPriority;not null;default:0;index:idx_cc_detail_backlog,priority:2,sort:desc"`
+	ListingID                string     `gorm:"primaryKey;column:listingId;index:idx_cc_missing_sweep,priority:3"`
 	Listing                  Listing    `gorm:"foreignKey:ListingID;constraint:OnUpdate:CASCADE,OnDelete:CASCADE"`
-	ExternalItemID           *string    `gorm:"column:externalItemId;index"`
+	ExternalItemID           *string    `gorm:"column:externalItemId"`
 	FirstSeenSweepID         int64      `gorm:"column:firstSeenSweepId"`
-	LastSeenSweepID          int64      `gorm:"column:lastSeenSweepId;index"`
+	LastSeenSweepID          int64      `gorm:"column:lastSeenSweepId;index:idx_cc_missing_sweep,priority:2"`
 	LastSeenPage             int        `gorm:"column:lastSeenPage"`
-	LastListedAt             time.Time  `gorm:"column:lastListedAt;index"`
+	LastListedAt             time.Time  `gorm:"column:lastListedAt"`
 	DetailFetchCount         int        `gorm:"column:detailFetchCount"`
 	LastDetailStatus         *string    `gorm:"column:lastDetailStatus"`
-	SourceStatus             string     `gorm:"column:sourceStatus;index;index:idx_cc_meta_prune,priority:1"` // available, suspected_missing, confirmed_missing
-	MissingSuspectedAt       *time.Time `gorm:"column:missingSuspectedAt;index"`
+	SourceStatus             string     `gorm:"column:sourceStatus;index:idx_cc_meta_prune,priority:1;index:idx_cc_missing_sweep,priority:1"` // available, suspected_missing, confirmed_missing
+	MissingSuspectedAt       *time.Time `gorm:"column:missingSuspectedAt"`
 	MissingVerifiedAt        *time.Time `gorm:"column:missingVerifiedAt;index:idx_cc_meta_prune,priority:2"`
 	MissingVerificationCount int        `gorm:"column:missingVerificationCount"`
-	DeletedAt                *time.Time `gorm:"column:deletedAt;index"`
-	CreatedAt                time.Time  `gorm:"column:createdAt"`
+	DeletedAt                *time.Time `gorm:"column:deletedAt"`
+	CreatedAt                time.Time  `gorm:"column:createdAt;index:idx_cc_detail_backlog,priority:3,sort:desc"`
 	UpdatedAt                time.Time  `gorm:"column:updatedAt"`
 }
 
@@ -382,15 +384,15 @@ func (CashConvertersListingMeta) TableName() string {
 
 type CashConvertersDetailJob struct {
 	ID            string     `gorm:"primaryKey;column:id"`
-	ListingID     string     `gorm:"column:listingId;index;uniqueIndex:idx_cc_detail_stage"`
-	DueAt         time.Time  `gorm:"column:dueAt;index;index:idx_cc_detail_due,priority:2"`
-	Stage         string     `gorm:"column:stage;uniqueIndex:idx_cc_detail_stage"` // initial, plus_5m, plus_10m, plus_60m, plus_300m, missing_verify
-	Priority      int        `gorm:"column:priority;index:idx_cc_detail_queue,priority:2"`
+	ListingID     string     `gorm:"column:listingId;uniqueIndex:idx_cc_pending_listing"`
+	DueAt         time.Time  `gorm:"column:dueAt;index:idx_cc_detail_initial_queue,priority:3,where:stage = 'initial';index:idx_cc_detail_followup_queue,priority:2,where:stage <> 'initial'"`
+	Stage         string     `gorm:"column:stage"` // initial, plus_5m, plus_10m, plus_60m, plus_300m, missing_verify
+	Priority      int        `gorm:"column:priority;index:idx_cc_detail_initial_queue,priority:1,where:stage = 'initial',sort:desc;index:idx_cc_detail_followup_queue,priority:1,where:stage <> 'initial',sort:desc"`
 	Attempts      int        `gorm:"column:attempts"`
 	LastAttemptAt *time.Time `gorm:"column:lastAttemptAt"`
-	CompletedAt   *time.Time `gorm:"column:completedAt;index;index:idx_cc_detail_due,priority:1"`
+	CompletedAt   *time.Time `gorm:"column:completedAt"`
 	LastError     *string    `gorm:"column:lastError"`
-	CreatedAt     time.Time  `gorm:"column:createdAt"`
+	CreatedAt     time.Time  `gorm:"column:createdAt;index:idx_cc_detail_initial_queue,priority:2,sort:desc,where:stage = 'initial'"`
 	UpdatedAt     time.Time  `gorm:"column:updatedAt"`
 }
 
@@ -405,9 +407,9 @@ type CashConvertersSearchDoc struct {
 	CanonicalURL string     `gorm:"column:canonicalUrl"`
 	ImageURL     *string    `gorm:"column:imageUrl"`
 	TotalPrice   *float64   `gorm:"column:totalPrice"`
-	Availability string     `gorm:"column:availability;index"`
-	SourceStatus string     `gorm:"column:sourceStatus;index"`
-	LastSeenAt   time.Time  `gorm:"column:lastSeenAt;index"`
+	Availability string     `gorm:"column:availability"`
+	SourceStatus string     `gorm:"column:sourceStatus"`
+	LastSeenAt   time.Time  `gorm:"column:lastSeenAt"`
 	LastDetailAt *time.Time `gorm:"column:lastDetailAt"`
 	UpdatedAt    time.Time  `gorm:"column:updatedAt"`
 }
@@ -426,4 +428,27 @@ type CashConvertersDeletedListing struct {
 
 func (CashConvertersDeletedListing) TableName() string {
 	return "CashConvertersDeletedListing"
+}
+
+// AppliedQueryBatch is a durable receipt committed with an approved AI batch.
+// Keeping receipts makes retries safe even after a lost reply or process restart.
+type AppliedQueryBatch struct {
+	Token         string    `gorm:"primaryKey"`
+	UserID        string    `gorm:"not null"`
+	AppliedCount  int       `gorm:"not null"`
+	AppliedAt     time.Time `gorm:"not null"`
+	AuditJSON     string    `gorm:"not null;default:''"`
+	ReversesToken string    `gorm:"not null;default:''"`
+	RevertedBy    string    `gorm:"not null;default:''"`
+}
+
+// ScannerDailyCoverage stores invocation telemetry in bounded daily buckets.
+// A return without error does not prove that every query was scraped successfully.
+type ScannerDailyCoverage struct {
+	Scanner        string    `gorm:"primaryKey"`
+	Day            string    `gorm:"primaryKey"`
+	Invocations    int       `gorm:"not null"`
+	ReturnedErrors int       `gorm:"not null"`
+	LastStartedAt  time.Time `gorm:"not null"`
+	LastFinishedAt time.Time `gorm:"not null"`
 }

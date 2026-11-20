@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"testing"
+	"time"
 
 	qry "dealscanner/internal/db/query"
 	"dealscanner/internal/models"
@@ -378,5 +380,64 @@ func TestCashConvertersScannerAPIErrorResilience(t *testing.T) {
 
 	if state.LastError == nil {
 		t.Errorf("expected state.LastError to record API error")
+	}
+}
+
+func TestCashConvertersResumesMissingMarkAfterCheckpointedSweep(t *testing.T) {
+	db, err := models.Open("file:"+filepath.Join(t.TempDir(), "resume.db"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := pool.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	client := qry.Use(db)
+	if err := client.UpdateGlobals(context.Background(), &models.Globals{ID: "1", CashConverters: true}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	// Sweep completion was checkpointed by a previous invocation, but its missing
+	// detection never finished. This invocation does not complete another sweep.
+	state, err := client.GetCashConvertersScanState(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.CurrentSweepID = 2
+	state.LastSweepCompletedAt = &now
+	if err := client.UpdateCashConvertersScanState(context.Background(), state); err != nil {
+		t.Fatal(err)
+	}
+	for _, model := range []interface{}{
+		&models.Listing{ID: "old", Source: "cashConverters", Title: "Old", CanonicalUrl: "https://example.test/old", FirstSeenAt: now, LastSeenAt: now},
+		&models.CashConvertersListingMeta{ListingID: "old", LastSeenSweepID: 0, SourceStatus: "available", MissingVerificationCount: 1, UpdatedAt: now},
+		&models.CashConvertersSearchDoc{ListingID: "old", Title: "Old", CanonicalURL: "https://example.test/old", Availability: "available", SourceStatus: "available", UpdatedAt: now},
+	} {
+		if err := db.Create(model).Error; err != nil {
+			t.Fatal(err)
+		}
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "catalogue temporarily unavailable", http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	scanner := NewCashConvertersScanner(client)
+	scanner.baseURL = server.URL
+	if _, err := scanner.Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"CashConvertersListingMeta", "CashConvertersSearchDoc"} {
+		var count int64
+		if err := db.Table(table).Where("listingId='old' AND sourceStatus='suspected_missing'").Count(&count).Error; err != nil {
+			t.Fatal(err)
+		}
+		if count != 1 {
+			t.Fatalf("%s: unfinished missing detection was not resumed", table)
+		}
 	}
 }

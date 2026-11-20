@@ -135,7 +135,7 @@ func (s *SteamMarketScanner) Scan(ctx context.Context) ([]notifications.AppNotif
 			}
 
 			if decision.Type == qry.DecisionTypeNotify {
-				title := fmt.Sprintf("a %s is available for $%.2f USD at: %s", found.Title, *found.TotalPrice, found.CanonicalUrl)
+				title := fmt.Sprintf("$%.2f USD — %s\n%s", *found.TotalPrice, found.Title, found.CanonicalUrl)
 				notifs = append(notifs, notifications.AppNotification{
 					Kind:     "deal",
 					Source:   "steamMarket",

@@ -33,17 +33,18 @@ const DefaultScanTimeout = 3 * time.Minute
 const runtimeStateFlushIntervalCycles = 10
 
 type Runner struct {
-	cfg          *config.Config
-	dbClient     *qry.Query
-	stateManager *runtime.StateManager
-	notifService *notifications.NotificationService
-	statusSetter StatusSetter
-	verboseLogs  verboseLogSender
-	scanners     []Scanner
-	scanTimeout  time.Duration
-	statusMu     sync.Mutex
-	scanMu       sync.Mutex
-	previousScan *scanStatusResult
+	cfg           *config.Config
+	dbClient      *qry.Query
+	stateManager  *runtime.StateManager
+	notifService  *notifications.NotificationService
+	statusSetter  StatusSetter
+	verboseLogs   verboseLogSender
+	scanners      []Scanner
+	scanTimeout   time.Duration
+	statusMu      sync.Mutex
+	scanMu        sync.Mutex
+	previousScan  *scanStatusResult
+	betweenPasses func(context.Context) error
 }
 
 type scanTimeoutError struct {
@@ -90,6 +91,18 @@ func NewRunner(
 
 func (r *Runner) RegisterScanner(s Scanner) {
 	r.scanners = append(r.scanners, s)
+}
+
+// SetBetweenPassesHook is configured before Start. The hook runs while scanMu
+// excludes every scheduled and manual scan, including its database work.
+func (r *Runner) SetBetweenPassesHook(hook func(context.Context) error) { r.betweenPasses = hook }
+
+func (r *Runner) preparePass(ctx context.Context) {
+	if r.betweenPasses != nil {
+		if err := r.betweenPasses(ctx); err != nil {
+			log.Printf("Between-pass maintenance: %v", err)
+		}
+	}
 }
 
 func (r *Runner) Start(ctx context.Context) {
@@ -220,6 +233,10 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 	// background loop and amplify SQLite contention or browser load.
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
+	r.preparePass(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 
 	// Execute registered scanners sequentially.
 	for _, sc := range r.scanners {
@@ -277,6 +294,10 @@ func (r *Runner) publish(ctx context.Context, notifs []notifications.AppNotifica
 func (r *Runner) RunManualScanOnce(ctx context.Context) {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
+	r.preparePass(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 
 	record := r.stateManager.BeginScanRun("manual")
 	log.Println("Manual scan run started...")
@@ -334,6 +355,11 @@ func (r *Runner) scanWithTimedStatus(
 	}
 
 	notifs, err := r.runScannerWithTimeout(ctx, sc)
+	if r.dbClient != nil {
+		if coverageErr := r.dbClient.RecordScannerInvocation(ctx, sc.Name(), startedAt, time.Now().UTC(), err != nil); coverageErr != nil {
+			log.Printf("Could not record scanner coverage for %s: %v", sc.Name(), coverageErr)
+		}
+	}
 	stopStatus()
 	elapsed := time.Since(startedAt)
 	r.setPreviousScanResult(scanStatusResult{

@@ -52,6 +52,17 @@ func (q *Query) ListSavedQueries(ctx context.Context, queryType string) ([]Query
 		return cached, nil
 	}
 
+	list, err := q.ListSavedQueriesFresh(ctx, queryType)
+	if err != nil {
+		return nil, err
+	}
+	defaultSavedQueryCache.set(queryType, list)
+	return list, nil
+}
+
+// ListSavedQueriesFresh reads the current transaction without using or populating
+// the process cache. Use it for revision checks and uncommitted mutations.
+func (q *Query) ListSavedQueriesFresh(ctx context.Context, queryType string) ([]QueryItem, error) {
 	list := make([]QueryItem, 0)
 
 	// CashConverters
@@ -225,12 +236,11 @@ func (q *Query) ListSavedQueries(ctx context.Context, queryType string) ([]Query
 		}
 	}
 
-	defaultSavedQueryCache.set(queryType, list)
 	return list, nil
 }
 
 func (q *Query) fetchQueryItem(ctx context.Context, queryType string, queryId string) (QueryItem, error) {
-	queries, err := q.ListSavedQueries(ctx, queryType)
+	queries, err := q.ListSavedQueriesFresh(ctx, queryType)
 	if err != nil || len(queries) == 0 {
 		return QueryItem{}, fmt.Errorf("failed to retrieve query: %w", err)
 	}
@@ -251,7 +261,7 @@ func (q *Query) CreateCashConvertersQuery(ctx context.Context, dmOnly bool, inpu
 		CreatedAt: time.Now().UTC(),
 	}
 
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		scanMode := input.ScanMode
 		if scanMode == "" {
 			scanMode = "siteWide"
@@ -299,7 +309,7 @@ func (q *Query) CreateEbayQuery(ctx context.Context, dmOnly bool, eb *models.Eba
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -320,7 +330,7 @@ func (q *Query) CreateGumtreeQuery(ctx context.Context, dmOnly bool, gt *models.
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -341,7 +351,7 @@ func (q *Query) CreateSalvosQuery(ctx context.Context, dmOnly bool, sa *models.S
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -362,7 +372,7 @@ func (q *Query) CreateCsMarketQuery(ctx context.Context, dmOnly bool, cm *models
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -386,7 +396,7 @@ func (q *Query) CreateSteamMarketQuery(ctx context.Context, dmOnly bool, sm *mod
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -410,7 +420,7 @@ func (q *Query) CreateCsTradeBotQuery(ctx context.Context, dmOnly bool, ct *mode
 		DmOnly:    dmOnly,
 		CreatedAt: time.Now().UTC(),
 	}
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		if err := tx.SearchQuery.WithContext(ctx).Create(&qParent); err != nil {
 			return err
 		}
@@ -425,7 +435,7 @@ func (q *Query) CreateCsTradeBotQuery(ctx context.Context, dmOnly bool, ct *mode
 }
 
 func (q *Query) UpdateCashConvertersQuery(ctx context.Context, id string, dmOnly bool, input CashConvertersQueryInput) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.CashConvertersFilter.WithContext(ctx).Where(tx.CashConvertersFilter.ID.Eq(id)).First()
 		if err != nil {
 			return err
@@ -479,7 +489,7 @@ func (q *Query) UpdateCashConvertersQuery(ctx context.Context, id string, dmOnly
 }
 
 func (q *Query) UpdateEbayQuery(ctx context.Context, id string, dmOnly bool, eb *models.Ebay) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.Ebay.WithContext(ctx).Where(tx.Ebay.Url.Eq(id)).First()
 		if err != nil {
 			return err
@@ -504,7 +514,7 @@ func (q *Query) UpdateEbayQuery(ctx context.Context, id string, dmOnly bool, eb 
 }
 
 func (q *Query) UpdateGumtreeQuery(ctx context.Context, id string, dmOnly bool, gt *models.Gumtree) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.Gumtree.WithContext(ctx).Where(tx.Gumtree.Url.Eq(id)).First()
 		if err != nil {
 			return err
@@ -529,7 +539,7 @@ func (q *Query) UpdateGumtreeQuery(ctx context.Context, id string, dmOnly bool, 
 }
 
 func (q *Query) UpdateSalvosQuery(ctx context.Context, id string, dmOnly bool, sa *models.Salvos) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.Salvos.WithContext(ctx).Where(tx.Salvos.Name.Eq(id)).First()
 		if err != nil {
 			return err
@@ -555,7 +565,7 @@ func (q *Query) UpdateSalvosQuery(ctx context.Context, id string, dmOnly bool, s
 }
 
 func (q *Query) UpdateCsMarketQuery(ctx context.Context, id string, dmOnly bool, cm *models.CsMarket) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.CsMarket.WithContext(ctx).Where(tx.CsMarket.Url.Eq(id)).First()
 		if err != nil {
 			return err
@@ -585,7 +595,7 @@ func (q *Query) UpdateCsMarketQuery(ctx context.Context, id string, dmOnly bool,
 }
 
 func (q *Query) UpdateSteamMarketQuery(ctx context.Context, id string, dmOnly bool, sm *models.SteamMarket) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.SteamMarket.WithContext(ctx).Where(tx.SteamMarket.Name.Eq(id)).First()
 		if err != nil {
 			return err
@@ -614,7 +624,7 @@ func (q *Query) UpdateSteamMarketQuery(ctx context.Context, id string, dmOnly bo
 }
 
 func (q *Query) UpdateCsTradeBotQuery(ctx context.Context, id string, dmOnly bool, ct *models.CsTradeBot) (QueryItem, error) {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		existing, err := tx.CsTradeBot.WithContext(ctx).Where(tx.CsTradeBot.Name.Eq(id)).First()
 		if err != nil {
 			return err
@@ -641,7 +651,7 @@ func (q *Query) UpdateCsTradeBotQuery(ctx context.Context, id string, dmOnly boo
 }
 
 func (q *Query) DeleteSavedQuery(ctx context.Context, queryType string, id string) error {
-	err := q.Transaction(func(tx *Query) error {
+	err := q.TransactionContext(ctx, func(tx *Query) error {
 		var queryId string
 		var cashConvertersURL string
 		var err error

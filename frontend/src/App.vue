@@ -3,6 +3,7 @@ import { computed, defineAsyncComponent, onMounted, ref } from "vue";
 import { ResultAsync } from "neverthrow";
 
 import {
+  isVmDevelopment,
   getApiClient,
   getApiHeaders,
   getApiHost,
@@ -92,13 +93,19 @@ async function refresh() {
     const res = await getApiClient().GET("/api/status", {
       headers: getApiHeaders(),
     });
-    return res.data ?? null;
+    return res;
   }, (error) => toError(error, "Failed to load status"))();
 
   if (result.isErr()) {
+    runtime.value = null;
     errorMessage.value = result.error.message;
   } else {
-    runtime.value = result.value;
+    if (result.value.error || !result.value.data) {
+      runtime.value = null;
+      errorMessage.value = "Cannot connect to the API. Check the connection and API credentials, then refresh.";
+    } else {
+      runtime.value = result.value.data;
+    }
   }
   loading.value = false;
 }
@@ -127,18 +134,20 @@ onMounted(async () => {
           </nav>
 
           <div class="ml-auto flex flex-wrap items-center gap-2">
+            <Badge v-if="isVmDevelopment" variant="warning">Live VM · dealvm</Badge>
             <Badge variant="outline">Bot: {{ botStatus.label }}</Badge>
             <Badge variant="outline">Scan: {{ scanStatus.label }}</Badge>
             <Badge :variant="testingBadgeVariant">{{ testingBadge }}</Badge>
             <Button size="icon" variant="outline" :disabled="loading" title="Refresh status" @click="refresh">
               {{ loading ? "…" : "↻" }}
             </Button>
-            <Button size="icon" variant="outline" title="API settings" @click="showSettings = !showSettings">
+            <Button v-if="!isVmDevelopment" size="icon" variant="outline" title="API settings" @click="showSettings = !showSettings">
               ⚙
             </Button>
           </div>
         </div>
 
+        <p v-if="errorMessage" role="alert" class="mt-2 text-sm text-red-200">{{ errorMessage }}</p>
         <div v-if="showSettings" class="grid gap-3 rounded-lg border border-border/70 bg-card/70 p-3 md:grid-cols-3">
           <div class="space-y-2 md:col-span-1">
             <Label>API host</Label>

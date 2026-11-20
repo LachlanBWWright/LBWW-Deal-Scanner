@@ -2,12 +2,7 @@ package query
 
 import (
 	"context"
-	"log"
 	"time"
-
-	"dealscanner/internal/models"
-
-	"gorm.io/gorm"
 )
 
 type RetentionPolicy struct {
@@ -20,93 +15,72 @@ type RetentionPruneResult struct {
 	ListingObservationsDeleted int64
 	QueryListingStatesDeleted  int64
 	ListingsDeleted            int64
+	Pending                    bool
 	TtlItemsDeleted            int64
 }
 
-func (q *Query) StartRetentionPruner(ctx context.Context, interval time.Duration, policy RetentionPolicy) {
-	if interval <= 0 {
-		interval = 24 * time.Hour
-	}
-
-	q.logRetentionPrune(ctx, policy)
-
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			q.logRetentionPrune(ctx, policy)
-		}
-	}
-}
-
-func (q *Query) logRetentionPrune(ctx context.Context, policy RetentionPolicy) {
-	result, err := q.PruneDatabase(ctx, time.Now().UTC(), policy)
-	if err != nil {
-		log.Printf("Database retention prune failed: %v", err)
-		return
-	}
-	log.Printf(
-		"Database retention prune complete: observations=%d states=%d listings=%d ttl=%d",
-		result.ListingObservationsDeleted,
-		result.QueryListingStatesDeleted,
-		result.ListingsDeleted,
-		result.TtlItemsDeleted,
-	)
-}
-
+// PruneDatabase runs a work unit of at most 2,000 rows per table, committing
+// each 200-row DELETE separately. Pending asks the between-pass scheduler to
+// resume next pass. Caller cancellation reports already-committed progress.
 func (q *Query) PruneDatabase(ctx context.Context, now time.Time, policy RetentionPolicy) (RetentionPruneResult, error) {
 	result := RetentionPruneResult{}
-
-	err := q.UnderlyingDB().WithContext(ctx).Transaction(func(tx *gorm.DB) error {
-		if policy.ObservationRetention > 0 {
-			observationCutoff := now.Add(-policy.ObservationRetention)
-			db := tx.Where("observedAt < ?", observationCutoff).Delete(&models.ListingObservation{})
-			if db.Error != nil {
-				return db.Error
+	type pruneStep struct {
+		sql     string
+		args    []interface{}
+		deleted *int64
+	}
+	steps := []pruneStep{}
+	if policy.ObservationRetention > 0 {
+		steps = append(steps, pruneStep{
+			sql:  `DELETE FROM ListingObservation WHERE rowid IN (SELECT rowid FROM ListingObservation WHERE observedAt < ? ORDER BY observedAt,rowid LIMIT 200)`,
+			args: []interface{}{now.Add(-policy.ObservationRetention)}, deleted: &result.ListingObservationsDeleted,
+		})
+	}
+	if policy.ListingRetention > 0 {
+		cutoff := now.Add(-policy.ListingRetention)
+		steps = append(steps, pruneStep{
+			sql:  `DELETE FROM QueryListingState WHERE rowid IN (SELECT rowid FROM QueryListingState WHERE lastEvaluatedAt < ? AND (lastNotifiedAt IS NULL OR lastNotifiedAt < ?) ORDER BY lastEvaluatedAt LIMIT 200)`,
+			args: []interface{}{cutoff, cutoff}, deleted: &result.QueryListingStatesDeleted,
+		}, pruneStep{
+			sql:  `DELETE FROM Listing WHERE rowid IN (SELECT rowid FROM Listing WHERE lastSeenAt < ? AND NOT EXISTS (SELECT 1 FROM QueryListingState s WHERE s.listingId=Listing.id) AND NOT EXISTS (SELECT 1 FROM ListingObservation o WHERE o.listingId=Listing.id) ORDER BY lastSeenAt,rowid LIMIT 200)`,
+			args: []interface{}{cutoff}, deleted: &result.ListingsDeleted,
+		})
+	}
+	if policy.TtlRetention > 0 {
+		steps = append(steps, pruneStep{
+			sql:  `DELETE FROM TtlItem WHERE rowid IN (SELECT rowid FROM TtlItem WHERE lastUpdated < ? ORDER BY lastUpdated,rowid LIMIT 200)`,
+			args: []interface{}{now.Add(-policy.TtlRetention)}, deleted: &result.TtlItemsDeleted,
+		})
+	}
+	for _, step := range steps {
+		for page := 0; page < 10; page++ {
+			batch := q.db.WithContext(ctx).Exec(step.sql, step.args...)
+			if batch.Error != nil {
+				return result, batch.Error
 			}
-			result.ListingObservationsDeleted = db.RowsAffected
+			*step.deleted += batch.RowsAffected
+			if batch.RowsAffected < 200 {
+				break
+			}
+			if page == 9 {
+				result.Pending = true
+			}
+			if err := yieldMaintenanceWriter(ctx); err != nil {
+				return result, err
+			}
 		}
+	}
+	return result, nil
+}
 
-		if policy.ListingRetention > 0 {
-			listingCutoff := now.Add(-policy.ListingRetention)
-			db := tx.Where(
-				"lastEvaluatedAt < ? AND (lastNotifiedAt IS NULL OR lastNotifiedAt < ?)",
-				listingCutoff,
-				listingCutoff,
-			).Delete(&models.QueryListingState{})
-			if db.Error != nil {
-				return db.Error
-			}
-			result.QueryListingStatesDeleted = db.RowsAffected
-
-			referencedStates := tx.Model(&models.QueryListingState{}).Select("listingId")
-			referencedObservations := tx.Model(&models.ListingObservation{}).Select("listingId")
-			db = tx.
-				Where("lastSeenAt < ?", listingCutoff).
-				Where("id NOT IN (?)", referencedStates).
-				Where("id NOT IN (?)", referencedObservations).
-				Delete(&models.Listing{})
-			if db.Error != nil {
-				return db.Error
-			}
-			result.ListingsDeleted = db.RowsAffected
-		}
-
-		if policy.TtlRetention > 0 {
-			ttlCutoff := now.Add(-policy.TtlRetention)
-			db := tx.Where("lastUpdated < ?", ttlCutoff).Delete(&models.TtlItem{})
-			if db.Error != nil {
-				return db.Error
-			}
-			result.TtlItemsDeleted = db.RowsAffected
-		}
-
+// A brief cancellable pause gives scanner/API writes a chance between batches.
+func yieldMaintenanceWriter(ctx context.Context) error {
+	timer := time.NewTimer(5 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
 		return nil
-	})
-
-	return result, err
+	}
 }

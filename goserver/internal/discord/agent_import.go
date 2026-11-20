@@ -7,24 +7,24 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
-	"github.com/google/uuid"
 
 	"dealscanner/internal/db/query"
 	"dealscanner/internal/models"
 )
 
-const agentChangesInstructions = `Return JSON in this format: {"format":"dealscanner.query-changes","version":1,"changes":[{"operation":"update","queryId":"EXPORTED_QUERY_ID","revision":"EXPORTED_REVISION","query":{"type":"ebay","url":"https://www.ebay.com.au/...","maxPrice":30,"dmOnly":false},"rationale":"..."}]}. For creates use operation create and omit queryId and revision. Provide complete query fields, not a patch. Supported types: cashConverters, ebay, gumtree, salvos, csMarket, steamMarket, csTradeBot. eBay, Gumtree and CS Market require url; Salvos, Steam and CS Trade Bot require name. maxPrice is required except for Cash Converters, where it can be null. Cash Converters uses scanMode (siteWide only), requiredPhrases and excludePhrases as comma-separated strings, requiredMatchMode and excludeMatchMode (all_words, any_words, all_substring, any_substring). Salvos needs minPrice; CS Market needs maxFloat; CS Trade Bot needs minFloat and maxFloat. Updates must include all fields, including null minPrice/maxPrice where unset and empty strings for unset phrase fields. Preserve all relevant fields on updates. Prices are AUD where appropriate. Do not add unrecognized fields. Return no deletions.`
+const agentChangesInstructions = `Return JSON in this format: {"format":"dealscanner.query-changes","version":1,"changes":[{"operation":"update","queryId":"EXPORTED_QUERY_ID","revision":"EXPORTED_REVISION","query":{"type":"ebay","url":"https://www.ebay.com.au/...","maxPrice":30,"dmOnly":false},"rationale":"..."}]}. For creates use operation create and omit queryId and revision. Use exported editable objects as query values, not full exported records. Never include id, queryId, lastPrice, revision or legacy fields inside query. Provide complete query fields, not a patch. Supported types: cashConverters, ebay, gumtree, salvos, csMarket, steamMarket, csTradeBot. eBay, Gumtree and CS Market require url; Salvos, Steam and CS Trade Bot require name. maxPrice is required except for Cash Converters, where it can be null. Cash Converters uses scanMode (siteWide only), requiredPhrases and excludePhrases as comma-separated strings, requiredMatchMode and excludeMatchMode (all_words, any_words, all_substring, any_substring). Salvos needs minPrice; CS Market needs maxFloat; CS Trade Bot needs minFloat and maxFloat. Updates must include all fields, including null minPrice/maxPrice where unset and empty strings for unset phrase fields. Preserve all relevant fields on updates. Prices are AUD where appropriate. Do not add unrecognized fields. Return no deletions.`
 
 type agentChange struct {
 	Operation string          `json:"operation"`
 	QueryID   string          `json:"queryId,omitempty"`
 	Revision  string          `json:"revision,omitempty"`
-	Query     query.QueryItem `json:"query"`
+	Query     agentQueryInput `json:"query"`
 	Rationale string          `json:"rationale,omitempty"`
 }
 type agentChanges struct {
@@ -34,6 +34,7 @@ type agentChanges struct {
 }
 
 func queryRevision(q query.QueryItem) (string, error) {
+	q.LastPrice = nil // Scanner observations are not editable query settings.
 	data, err := json.Marshal(q)
 	if err != nil {
 		return "", err
@@ -43,6 +44,9 @@ func queryRevision(q query.QueryItem) (string, error) {
 }
 func parseAgentChanges(input string) (agentChanges, error) {
 	var changes agentChanges
+	if len(input) > maxAgentImportBytes {
+		return changes, fmt.Errorf("JSON exceeds 256 KiB")
+	}
 	input = strings.TrimSpace(input)
 	if strings.HasPrefix(input, "```") {
 		input = strings.TrimSpace(strings.TrimPrefix(input, "```json"))
@@ -90,6 +94,13 @@ func parseAgentChanges(input string) (agentChanges, error) {
 		}
 		q := c.Query
 		fields := shape.Changes[n].Query
+		for field, value := range fields {
+			// Only optional numeric bounds may be null. A null boolean/string
+			// must never silently become false, empty, or a default match mode.
+			if strings.TrimSpace(string(value)) == "null" && field != "minPrice" && field != "maxPrice" {
+				return changes, fmt.Errorf("change %d: %s must not be null", n+1, field)
+			}
+		}
 		if c.Operation == "update" {
 			required := map[string][]string{"cashConverters": {"scanMode", "requiredPhrases", "requiredMatchMode", "excludePhrases", "excludeMatchMode", "minPrice", "maxPrice"}, "csMarket": {"displayUrl"}, "steamMarket": {"displayUrl"}}
 			for _, field := range required[q.Type] {
@@ -165,7 +176,7 @@ func agentString(v *string) string {
 	return *v
 }
 func (b *Bot) checkAgentChanges(ctx context.Context, changes agentChanges) ([]query.QueryItem, error) {
-	current, err := b.dbClient.ListSavedQueries(ctx, "")
+	current, err := b.dbClient.ListSavedQueriesFresh(ctx, "")
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +186,7 @@ func (b *Bot) checkAgentChanges(ctx context.Context, changes agentChanges) ([]qu
 	}
 	targets := make([]query.QueryItem, len(changes.Changes))
 	for n, c := range changes.Changes {
-		if c.Operation != "update" {
+		if c.Operation == "create" {
 			continue
 		}
 		q, ok := existing[c.QueryID]
@@ -193,68 +204,73 @@ func (b *Bot) checkAgentChanges(ctx context.Context, changes agentChanges) ([]qu
 	}
 	return targets, nil
 }
-func (b *Bot) applyAgentChange(ctx context.Context, c agentChange, old query.QueryItem) error {
+func (b *Bot) applyAgentChange(ctx context.Context, c agentChange, old query.QueryItem) (query.QueryItem, error) {
+	if c.Operation == "delete" {
+		return query.QueryItem{}, b.dbClient.DeleteSavedQuery(ctx, old.Type, old.Id)
+	}
 	q := c.Query
 	update := c.Operation == "update"
 	var err error
+	var result query.QueryItem
 	switch q.Type {
 	case "cashConverters":
 		v := query.CashConvertersQueryInput{Url: agentString(q.Url), ScanMode: agentString(q.ScanMode), RequiredPhrases: agentString(q.RequiredPhrases), RequiredMatchMode: agentString(q.RequiredMatchMode), ExcludePhrases: agentString(q.ExcludePhrases), ExcludeMatchMode: agentString(q.ExcludeMatchMode), MinPrice: q.MinPrice, MaxPrice: q.MaxPrice}
 		if update {
-			_, err = b.dbClient.UpdateCashConvertersQuery(ctx, old.Id, q.DmOnly, v)
+			result, err = b.dbClient.UpdateCashConvertersQuery(ctx, old.Id, q.DmOnly, v)
 		} else {
-			_, err = b.dbClient.CreateCashConvertersQuery(ctx, q.DmOnly, v)
+			result, err = b.dbClient.CreateCashConvertersQuery(ctx, q.DmOnly, v)
 		}
 	case "ebay":
 		v := models.Ebay{Url: agentString(q.Url), MaxPrice: agentFloat(q.MaxPrice)}
 		if update {
-			_, err = b.dbClient.UpdateEbayQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateEbayQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateEbayQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateEbayQuery(ctx, q.DmOnly, &v)
 		}
 	case "gumtree":
 		v := models.Gumtree{Url: agentString(q.Url), MaxPrice: agentFloat(q.MaxPrice)}
 		if update {
-			_, err = b.dbClient.UpdateGumtreeQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateGumtreeQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateGumtreeQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateGumtreeQuery(ctx, q.DmOnly, &v)
 		}
 	case "salvos":
 		v := models.Salvos{Name: agentString(q.Name), MinPrice: agentFloat(q.MinPrice), MaxPrice: agentFloat(q.MaxPrice)}
 		if update {
-			_, err = b.dbClient.UpdateSalvosQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateSalvosQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateSalvosQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateSalvosQuery(ctx, q.DmOnly, &v)
 		}
 	case "csMarket":
 		v := models.CsMarket{Url: agentString(q.Url), DisplayUrl: agentString(q.DisplayUrl), MaxPrice: agentFloat(q.MaxPrice), MaxFloat: agentFloat(q.MaxFloat)}
 		if update {
-			_, err = b.dbClient.UpdateCsMarketQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateCsMarketQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateCsMarketQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateCsMarketQuery(ctx, q.DmOnly, &v)
 		}
 	case "steamMarket":
 		v := models.SteamMarket{Name: agentString(q.Name), DisplayUrl: agentString(q.DisplayUrl), MaxPrice: agentFloat(q.MaxPrice)}
 		if update {
-			_, err = b.dbClient.UpdateSteamMarketQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateSteamMarketQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateSteamMarketQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateSteamMarketQuery(ctx, q.DmOnly, &v)
 		}
 	case "csTradeBot":
 		v := models.CsTradeBot{Name: agentString(q.Name), MaxPrice: agentFloat(q.MaxPrice), MinFloat: agentFloat(q.MinFloat), MaxFloat: agentFloat(q.MaxFloat)}
 		if update {
-			_, err = b.dbClient.UpdateCsTradeBotQuery(ctx, old.Id, q.DmOnly, &v)
+			result, err = b.dbClient.UpdateCsTradeBotQuery(ctx, old.Id, q.DmOnly, &v)
 		} else {
-			_, err = b.dbClient.CreateCsTradeBotQuery(ctx, q.DmOnly, &v)
+			result, err = b.dbClient.CreateCsTradeBotQuery(ctx, q.DmOnly, &v)
 		}
 	}
-	return err
+	return result, err
 }
 
 type pendingAgentImport struct {
 	UserID  string
 	Changes agentChanges
 	Expires time.Time
+	UndoOf  string
 }
 
 func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *discordgo.InteractionCreate, name string, opts map[string]*discordgo.ApplicationCommandInteractionDataOption) {
@@ -265,19 +281,54 @@ func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *di
 		userID = i.User.ID
 	}
 	reply := func(message string) {
-		_, _ = s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &message})
+		if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &message}); err != nil {
+			log.Printf("Could not deliver agent command response: %v", err)
+		}
 	}
 	if userID == "" {
 		reply("Could not identify the user.")
 		return
 	}
-	if name == "agentimport" {
-		opt := opts["json"]
-		if opt == nil {
-			reply("Paste a JSON changeset.")
+	if name == "agentaudit" || name == "agentundo" {
+		receiptToken := getStringOption(opts, "receipt")
+		receipt, found, err := b.dbClient.FindAppliedQueryBatch(ctx, receiptToken, userID)
+		if err != nil {
+			reply("Could not load receipt.")
 			return
 		}
-		changes, err := parseAgentChanges(opt.StringValue())
+		if !found {
+			reply("Receipt not found for your user.")
+			return
+		}
+		if name == "agentaudit" {
+			report, err := agentAuditReport(receipt)
+			if err != nil {
+				reply("Could not encode audit receipt.")
+				return
+			}
+			sendAgentFile(s, i, "Audit receipt; before/after settings are stored with this batch.", "agent-audit.json", report)
+			return
+		}
+		changes, old, err := b.prepareAgentUndo(ctx, receipt)
+		if err != nil {
+			reply(fmt.Sprintf("Cannot prepare undo: %v", err))
+			return
+		}
+		content, report, err := b.prepareAgentPreview(userID, changes, old, receiptToken)
+		if err != nil {
+			reply(fmt.Sprintf("Could not prepare undo preview: %v", err))
+			return
+		}
+		sendAgentFile(s, i, content, "agent-undo-preview.txt", report)
+		return
+	}
+	if name == "agentimport" {
+		input, err := loadAgentImport(ctx, i.ApplicationCommandData().Resolved, opts, agentAttachmentClient)
+		if err != nil {
+			reply(err.Error())
+			return
+		}
+		changes, err := parseAgentChanges(input)
 		if err != nil {
 			reply(fmt.Sprintf("Validation failed: %v", err))
 			return
@@ -287,60 +338,21 @@ func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *di
 			reply(fmt.Sprintf("Validation failed: %v", err))
 			return
 		}
-		token := uuid.NewString()
-		b.agentMu.Lock()
-		if b.agentPending == nil {
-			b.agentPending = make(map[string]pendingAgentImport)
+		content, report, err := b.prepareAgentPreview(userID, changes, old, "")
+		if err != nil {
+			reply(fmt.Sprintf("Could not prepare preview: %v", err))
+			return
 		}
-		for key, p := range b.agentPending {
-			if time.Now().After(p.Expires) {
-				delete(b.agentPending, key)
-			}
-		}
-		b.agentPending[token] = pendingAgentImport{UserID: userID, Changes: changes, Expires: time.Now().Add(15 * time.Minute)}
-		b.agentMu.Unlock()
-		lines := []string{}
-		for n, c := range changes.Changes {
-			before := ""
-			if c.Operation == "update" {
-				before = fmt.Sprintf(" (current max: %s)", formatAgentPrice(old[n].MaxPrice))
-			}
-			lines = append(lines, fmt.Sprintf("%d. %s %s%s", n+1, c.Operation, c.Query.Type, before))
-		}
-		report, _ := json.MarshalIndent(struct {
-			Proposed agentChanges      `json:"proposed"`
-			Current  []query.QueryItem `json:"currentBeforeChanges"`
-		}{Proposed: changes, Current: old}, "", "  ")
-		message := fmt.Sprintf("Preview: %d changes. Review the attached JSON. Use `/agentapply token:%s` within 15 minutes. Changes apply one at a time; a failure stops the batch.\n%s", len(changes.Changes), token, strings.Join(lines, "\n"))
-		if len(message) > 1800 {
-			message = fmt.Sprintf("Preview: %d changes. Review the attached JSON. Use `/agentapply token:%s` within 15 minutes. Changes apply one at a time; a failure stops the batch.", len(changes.Changes), token)
-		}
-		sendAgentFile(s, i, message, "proposed-changes.json", report)
+		sendAgentFile(s, i, content, "agent-preview.txt", report)
 		return
 	}
 	token := getStringOption(opts, "token")
-	b.agentMu.Lock()
-	p, ok := b.agentPending[token]
-	if ok && p.UserID == userID {
-		delete(b.agentPending, token)
-	}
-	b.agentMu.Unlock()
-	if !ok || p.UserID != userID || time.Now().After(p.Expires) {
-		reply("Preview expired or not found; run /agentimport again.")
-		return
-	}
-	old, err := b.checkAgentChanges(ctx, p.Changes)
+	count, err := b.applyAgentToken(ctx, userID, token)
 	if err != nil {
 		reply(fmt.Sprintf("Changes not applied: %v", err))
 		return
 	}
-	for n, c := range p.Changes.Changes {
-		if err := b.applyAgentChange(ctx, c, old[n]); err != nil {
-			reply(fmt.Sprintf("Applied %d of %d changes; change %d failed: %v. Review current queries before retrying.", n, len(p.Changes.Changes), n+1, err))
-			return
-		}
-	}
-	reply(fmt.Sprintf("Applied %d changes. Export queries to inspect the result.", len(p.Changes.Changes)))
+	reply(fmt.Sprintf("Applied %d changes. Receipt: %s. Reusing this token returns this result without applying again.", count, token))
 }
 
 func formatAgentPrice(v *float64) string {
@@ -348,4 +360,56 @@ func formatAgentPrice(v *float64) string {
 		return "unset"
 	}
 	return fmt.Sprintf("%.2f", *v)
+}
+
+// applyAgentToken retains previews on failure and returns durable receipts on
+// retries. Holding the mutex prevents simultaneous use of one in-memory preview;
+// database transactions provide cross-process serialization and idempotency.
+func (b *Bot) applyAgentToken(ctx context.Context, userID, token string) (int, error) {
+	b.agentMu.Lock()
+	defer b.agentMu.Unlock()
+	receipt, found, err := b.dbClient.FindAppliedQueryBatch(ctx, token, userID)
+	if err != nil {
+		return 0, err
+	}
+	if found {
+		return receipt.AppliedCount, nil
+	}
+	pending, ok := b.agentPending[token]
+	if !ok || pending.UserID != userID || time.Now().After(pending.Expires) {
+		return 0, fmt.Errorf("preview expired or not found; run /agentimport again")
+	}
+	receipt, err = b.dbClient.ApplyApprovedQueryBatch(ctx, query.ApprovedQueryBatch{Token: token, UserID: userID, Count: len(pending.Changes.Changes), ReversesToken: pending.UndoOf}, func(tx *query.Query) (string, error) {
+		bot := &Bot{dbClient: tx}
+		old, err := bot.checkAgentChanges(ctx, pending.Changes)
+		if err != nil {
+			return "", err
+		}
+		audit := agentAudit{Version: 1, Entries: []agentAuditEntry{}}
+		for n, change := range pending.Changes.Changes {
+			after, err := bot.applyAgentChange(ctx, change, old[n])
+			if err != nil {
+				return "", fmt.Errorf("change %d failed; entire batch rolled back: %w", n+1, err)
+			}
+			entry := agentAuditEntry{Operation: change.Operation, Rationale: change.Rationale}
+			if change.Operation != "create" {
+				before := old[n]
+				entry.Before = &before
+			}
+			if change.Operation != "delete" {
+				entry.After = &after
+			}
+			audit.Entries = append(audit.Entries, entry)
+		}
+		data, err := json.Marshal(audit)
+		if err != nil {
+			return "", err
+		}
+		return string(data), nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	delete(b.agentPending, token)
+	return receipt.AppliedCount, nil
 }
