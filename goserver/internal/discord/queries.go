@@ -124,7 +124,11 @@ func (b *Bot) sendPaginatedQueries(ctx context.Context, s *discordgo.Session, i 
 	for _, savedQuery := range queries {
 		formattedQueries = append(formattedQueries, b.formatQueriesWithFoundItems(ctx, []query.QueryItem{savedQuery}, ""))
 	}
-	pages := paginateQueryEntries(title, formattedQueries)
+	pages := make([]string, 0, len(formattedQueries))
+	for index, entry := range formattedQueries {
+		header := fmt.Sprintf("**%s (Page %d/%d)**\n", title, index+1, len(formattedQueries))
+		pages = append(pages, header+truncateToRuneLimit(entry, discordMessageLimit-len([]rune(header))))
+	}
 	totalPages := len(pages)
 	if page < 1 {
 		page = 1
@@ -223,6 +227,10 @@ func (b *Bot) sendPaginatedQueries(ctx context.Context, s *discordgo.Session, i 
 			},
 		}
 	}
+
+	components = append(components, discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+		discordgo.Button{Label: "Edit query", Style: discordgo.PrimaryButton, CustomID: queryEditPrefix + queries[page-1].QueryId},
+	}})
 
 	if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{
 		Content:    &content,

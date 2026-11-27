@@ -18,7 +18,7 @@ import (
 	"dealscanner/internal/models"
 )
 
-const agentChangesInstructions = `Return JSON in this format: {"format":"dealscanner.query-changes","version":1,"changes":[{"operation":"update","queryId":"EXPORTED_QUERY_ID","revision":"EXPORTED_REVISION","query":{"type":"ebay","url":"https://www.ebay.com.au/...","maxPrice":30,"dmOnly":false},"rationale":"..."}]}. For creates use operation create and omit queryId and revision. Use exported editable objects as query values, not full exported records. Never include id, queryId, lastPrice, revision or legacy fields inside query. Provide complete query fields, not a patch. Supported types: cashConverters, ebay, gumtree, salvos, csMarket, steamMarket, csTradeBot. eBay, Gumtree and CS Market require url; Salvos, Steam and CS Trade Bot require name. maxPrice is required except for Cash Converters, where it can be null. Cash Converters uses scanMode (siteWide only), requiredPhrases and excludePhrases as comma-separated strings, requiredMatchMode and excludeMatchMode (all_words, any_words, all_substring, any_substring). Salvos needs minPrice; CS Market needs maxFloat; CS Trade Bot needs minFloat and maxFloat. Updates must include all fields, including null minPrice/maxPrice where unset and empty strings for unset phrase fields. Preserve all relevant fields on updates. Prices are AUD where appropriate. Do not add unrecognized fields. Return no deletions.`
+const agentChangesInstructions = `Return JSON in this format: {"format":"dealscanner.query-changes","version":1,"changes":[{"operation":"update","queryId":"EXPORTED_QUERY_ID","revision":"EXPORTED_REVISION","query":{"type":"ebay","url":"https://www.ebay.com.au/...","maxPrice":30,"dmOnly":false},"rationale":"..."}]}. For creates use operation create and omit queryId and revision. Use exported editable objects as query values, not full exported records. Never include id, queryId, lastPrice, revision or legacy fields inside query. Provide complete query fields, not a patch. Supported types: cashConverters, ebay, gumtree, salvos, csMarket, steamMarket, csTradeBot. eBay, Gumtree and CS Market require url; Salvos, Steam and CS Trade Bot require name. maxPrice is required except for Cash Converters, where it can be null. Cash Converters uses scanMode (siteWide only), requiredPhrases and excludePhrases as comma-separated strings, requiredMatchMode and excludeMatchMode (all_words, any_words, all_substring, any_substring). Salvos needs minPrice; CS Market needs maxFloat; CS Trade Bot needs minFloat and maxFloat. Updates must include all fields, including null minPrice/maxPrice where unset and empty strings for unset phrase fields. Preserve all relevant fields on updates. Prices are AUD where appropriate. Do not add unrecognized fields. Each import file must contain 1–50 changes and be no larger than 256 KiB. For more than 50 changes, produce numbered JSON files, each with its own complete format/version/changes object and at most 50 changes. Keep each query in only one file; the user imports and approves each file separately. If no changes are justified, provide the report only; an empty changes array cannot be imported. Return no deletions.`
 
 type agentChange struct {
 	Operation string          `json:"operation"`
@@ -314,12 +314,12 @@ func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *di
 			reply(fmt.Sprintf("Cannot prepare undo: %v", err))
 			return
 		}
-		content, report, err := b.prepareAgentPreview(userID, changes, old, receiptToken)
+		content, report, token, err := b.prepareAgentPreview(userID, changes, old, receiptToken)
 		if err != nil {
 			reply(fmt.Sprintf("Could not prepare undo preview: %v", err))
 			return
 		}
-		sendAgentFile(s, i, content, "agent-undo-preview.txt", report)
+		sendAgentFile(s, i, content, "agent-undo-preview.txt", report, agentApplyRow(token))
 		return
 	}
 	if name == "agentimport" {
@@ -338,12 +338,12 @@ func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *di
 			reply(fmt.Sprintf("Validation failed: %v", err))
 			return
 		}
-		content, report, err := b.prepareAgentPreview(userID, changes, old, "")
+		content, report, token, err := b.prepareAgentPreview(userID, changes, old, "")
 		if err != nil {
 			reply(fmt.Sprintf("Could not prepare preview: %v", err))
 			return
 		}
-		sendAgentFile(s, i, content, "agent-preview.txt", report)
+		sendAgentFile(s, i, content, "agent-preview.txt", report, agentApplyRow(token))
 		return
 	}
 	token := getStringOption(opts, "token")
@@ -352,7 +352,17 @@ func (b *Bot) handleAgentImport(ctx context.Context, s *discordgo.Session, i *di
 		reply(fmt.Sprintf("Changes not applied: %v", err))
 		return
 	}
-	reply(fmt.Sprintf("Applied %d changes. Receipt: %s. Reusing this token returns this result without applying again.", count, token))
+	message := fmt.Sprintf("Applied %d changes.", count)
+	components := agentAppliedRows(token)
+	if _, err := s.InteractionResponseEdit(i.Interaction, &discordgo.WebhookEdit{Content: &message, Components: &components}); err != nil {
+		log.Printf("Could not deliver agent approval result: %v", err)
+	}
+	if i.Type == discordgo.InteractionMessageComponent && i.Message != nil {
+		// Preserve the original review and attachment, but retire its Apply button.
+		if _, err := s.WebhookMessageEdit(i.AppID, i.Token, i.Message.ID, &discordgo.WebhookEdit{Components: &components}); err != nil {
+			log.Printf("Could not mark agent preview as applied: %v", err)
+		}
+	}
 }
 
 func formatAgentPrice(v *float64) string {

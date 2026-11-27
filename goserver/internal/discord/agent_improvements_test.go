@@ -62,7 +62,7 @@ func TestAgentPreviewShowsFieldsIdentityRationaleAndRouting(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, expected := range []string{"query-123", "25 → 30", "true → false", "PUBLIC CHANNEL", "Sold comparable evidence"} {
+	for _, expected := range []string{"eBay search", "AUD $25 → AUD $30", "Direct messages only → Public channel", "Sold comparable evidence"} {
 		if !strings.Contains(review, expected) {
 			t.Fatalf("missing %q in %s", expected, review)
 		}
@@ -92,12 +92,20 @@ func TestAgentAttachmentImportsAreBoundedAndRestricted(t *testing.T) {
 	if err != nil || input != "{}" {
 		t.Fatalf("input=%q error=%v", input, err)
 	}
+
+	for _, host := range []string{"cdn.discordapp.com", "media.discordapp.net"} {
+		attachment.URL = "https://" + host + "/ephemeral-attachments/application/file/changes.json?ex=123&is=456&hm=signature"
+		input, err := loadAgentImport(context.Background(), resolved, options, client)
+		if err != nil || input != "{}" {
+			t.Fatalf("Discord command upload rejected: input=%q error=%v", input, err)
+		}
+	}
 	options["json"] = &discordgo.ApplicationCommandInteractionDataOption{Type: discordgo.ApplicationCommandOptionString, Value: "{}"}
 	if _, err := loadAgentImport(context.Background(), resolved, options, client); err == nil {
 		t.Fatal("ambiguous input accepted")
 	}
 	delete(options, "json")
-	for _, location := range []string{"http://cdn.discordapp.com/attachments/a", "https://localhost/attachments/a", "https://cdn.discordapp.com:443/attachments/a", "https://cdn.discordapp.com/elsewhere"} {
+	for _, location := range []string{"http://cdn.discordapp.com/attachments/a", "https://localhost/attachments/a", "https://cdn.discordapp.com:443/attachments/a", "https://cdn.discordapp.com/elsewhere", "https://cdn.discordapp.com.evil.test/ephemeral-attachments/a", "https://cdn.discordapp.com@evil.test/ephemeral-attachments/a", "https://cdn.discordapp.com/ephemeral-attachments-evil/a"} {
 		attachment.URL = location
 		before := requests
 		if _, err := loadAgentImport(context.Background(), resolved, options, client); err == nil {
@@ -150,5 +158,38 @@ func TestAgentSiteSchemasAndEditableRoundTrips(t *testing.T) {
 		if _, err := parseAgentChanges(string(data)); err != nil {
 			t.Fatalf("editable round trip %s: %v", data, err)
 		}
+	}
+}
+
+func TestLargeAgentPreviewIsReadableAndAggregatesWarnings(t *testing.T) {
+	bot, _ := setupAgentApply(t)
+	changes := agentChanges{}
+	old := []query.QueryItem{}
+	for n := 0; n < 25; n++ {
+		change := agentCreate("https://www.ebay.com.au/sch?_nkw=RTX")
+		change.Query.DmOnly = false
+		changes.Changes = append(changes.Changes, change)
+		old = append(old, query.QueryItem{})
+	}
+	content, report, token, err := bot.prepareAgentPreview("owner", changes, old, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, expected := range []string{"25 new", "25 searches will send alerts to the public channel.", "RTX", "Apply changes"} {
+		if !strings.Contains(content, expected) {
+			t.Fatalf("missing %q in %s", expected, content)
+		}
+	}
+	if strings.Contains(content, token) || strings.Contains(string(report), "Full settings (JSON)") || strings.Contains(content, "WARNING:") {
+		t.Fatal("preview exposes technical clutter")
+	}
+	if strings.Count(content, "25 searches will send alerts") != 1 {
+		t.Fatal("repeated routing warning")
+	}
+	if len([]rune(content)) > discordMessageLimit {
+		t.Fatal("preview exceeds Discord limit")
+	}
+	if !strings.Contains(string(report), "25. Add") {
+		t.Fatal("full review omits changes")
 	}
 }

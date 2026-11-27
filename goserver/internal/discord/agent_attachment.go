@@ -60,7 +60,7 @@ func loadAgentImport(ctx context.Context, resolved *discordgo.ApplicationCommand
 		return "", fmt.Errorf("attach a .json file")
 	}
 	location, err := url.Parse(attachment.URL)
-	if err != nil || location.Scheme != "https" || location.User != nil || location.Port() != "" || (location.Hostname() != "cdn.discordapp.com" && location.Hostname() != "media.discordapp.net") || !strings.HasPrefix(location.Path, "/attachments/") {
+	if err != nil || location.Scheme != "https" || location.User != nil || location.Port() != "" || (location.Hostname() != "cdn.discordapp.com" && location.Hostname() != "media.discordapp.net") || (!strings.HasPrefix(location.Path, "/attachments/") && !strings.HasPrefix(location.Path, "/ephemeral-attachments/")) {
 		return "", fmt.Errorf("attachment must be hosted by Discord")
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, location.String(), nil)

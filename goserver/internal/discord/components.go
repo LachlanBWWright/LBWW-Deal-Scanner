@@ -14,6 +14,10 @@ import (
 )
 
 func (b *Bot) handleButton(s *discordgo.Session, i *discordgo.InteractionCreate) {
+	if strings.HasPrefix(i.MessageComponentData().CustomID, queryEditPrefix) {
+		b.handleQueryEdit(s, i)
+		return
+	}
 	ctx := context.Background()
 	customId := i.MessageComponentData().CustomID
 
@@ -29,6 +33,40 @@ func (b *Bot) handleButton(s *discordgo.Session, i *discordgo.InteractionCreate)
 	}); err != nil {
 		log.Printf("Failed to acknowledge Discord button interaction: %v", err)
 		return
+	}
+
+	if customId == promptSelectID {
+		if err := b.authorizeCommand(ctx, i.Member); err != nil {
+			message := err.Error()
+			editAgentResponse(s, i, &discordgo.WebhookEdit{Content: &message})
+			return
+		}
+		values := i.MessageComponentData().Values
+		if len(values) != 1 {
+			return
+		}
+		b.handleAgentCommand(ctx, s, i, "agentprompt", map[string]*discordgo.ApplicationCommandInteractionDataOption{
+			"name": {Type: discordgo.ApplicationCommandOptionString, Value: values[0]},
+		})
+		return
+	}
+	if token, ok := strings.CutPrefix(customId, agentApplyPrefix); ok {
+		b.handleAgentImport(ctx, s, i, "agentapply", map[string]*discordgo.ApplicationCommandInteractionDataOption{
+			"token": {Type: discordgo.ApplicationCommandOptionString, Value: token},
+		})
+		return
+	}
+
+	for _, action := range []struct{ prefix, command string }{
+		{agentUndoPrefix, "agentundo"},
+		{agentAuditPrefix, "agentaudit"},
+	} {
+		if token, ok := strings.CutPrefix(customId, action.prefix); ok {
+			b.handleAgentImport(ctx, s, i, action.command, map[string]*discordgo.ApplicationCommandInteractionDataOption{
+				"receipt": {Type: discordgo.ApplicationCommandOptionString, Value: token},
+			})
+			return
+		}
 	}
 
 	action, err := b.dbClient.GetAction(ctx, customId)
@@ -226,3 +264,30 @@ func (b *Bot) handleButton(s *discordgo.Session, i *discordgo.InteractionCreate)
 }
 
 // SendDeal publishes a deal notification to the configured channel and subscribed users
+
+const agentApplyPrefix = "agent_apply:"
+
+func agentApplyRow(token string) discordgo.MessageComponent {
+	return discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+		discordgo.Button{Label: "Apply changes", Style: discordgo.SuccessButton, CustomID: agentApplyPrefix + token},
+	}}
+}
+
+const agentUndoPrefix = "agent_undo:"
+const agentAuditPrefix = "agent_audit:"
+
+func agentReceiptRow(token string) discordgo.MessageComponent {
+	return discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+		discordgo.Button{Label: "Undo changes", Style: discordgo.SecondaryButton, CustomID: agentUndoPrefix + token},
+		discordgo.Button{Label: "Download audit", Style: discordgo.SecondaryButton, CustomID: agentAuditPrefix + token},
+	}}
+}
+
+func agentAppliedRows(token string) []discordgo.MessageComponent {
+	return []discordgo.MessageComponent{
+		discordgo.ActionsRow{Components: []discordgo.MessageComponent{
+			discordgo.Button{Label: "Applied", Style: discordgo.SuccessButton, CustomID: agentApplyPrefix + token, Disabled: true},
+		}},
+		agentReceiptRow(token),
+	}
+}

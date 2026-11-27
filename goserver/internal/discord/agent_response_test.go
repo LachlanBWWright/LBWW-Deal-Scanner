@@ -113,3 +113,88 @@ func TestAgentPromptDeliversAttachmentAfterAcknowledgement(t *testing.T) {
 		}
 	}
 }
+
+func TestAgentApplyButtonUsesApprovalChecks(t *testing.T) {
+	for _, userID := range []string{"other-user", "owner"} {
+		t.Run(userID, func(t *testing.T) {
+			bot, _ := setupAgentApply(t)
+			addAgentPreview(bot, "button-batch", agentCreate("https://www.ebay.com.au/button"))
+			var response string
+			calls := 0
+			session := &discordgo.Session{Ratelimiter: discordgo.NewRatelimiter(), Client: &http.Client{Transport: attachmentTransport{respond: func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 2 {
+					body, err := io.ReadAll(r.Body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					response = string(body)
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+			}}}}
+			click := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+				ID: "id", AppID: "app", Token: "test", Type: discordgo.InteractionMessageComponent,
+				User: &discordgo.User{ID: userID},
+				Data: discordgo.MessageComponentInteractionData{CustomID: agentApplyPrefix + "button-batch"},
+			}}
+			bot.handleButton(session, click)
+			expected := "Changes not applied"
+			if userID == "owner" {
+				expected = "Applied 1 changes"
+			}
+			if calls != 2 || !strings.Contains(response, expected) {
+				t.Fatalf("unexpected button response (%d calls): %s", calls, response)
+			}
+			if userID == "owner" {
+				// A repeated click returns the receipt without duplicating changes.
+				calls = 0
+				bot.handleButton(session, click)
+				if !strings.Contains(response, expected) {
+					t.Fatalf("repeat click: %s", response)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentReceiptButtonsCheckOwner(t *testing.T) {
+	for _, action := range []struct{ prefix, expected string }{
+		{agentUndoPrefix, "Apply changes"},
+		{agentAuditPrefix, "agent-audit.json"},
+	} {
+		for _, userID := range []string{"owner", "other-user"} {
+			t.Run(action.prefix+userID, func(t *testing.T) {
+				bot, _ := setupAgentApply(t)
+				addAgentPreview(bot, "receipt-button", agentCreate("https://www.ebay.com.au/receipt"))
+				if _, err := bot.applyAgentToken(context.Background(), "owner", "receipt-button"); err != nil {
+					t.Fatal(err)
+				}
+				var response string
+				calls := 0
+				session := &discordgo.Session{Ratelimiter: discordgo.NewRatelimiter(), Client: &http.Client{Transport: attachmentTransport{respond: func(r *http.Request) (*http.Response, error) {
+					calls++
+					if calls > 1 {
+						body, err := io.ReadAll(r.Body)
+						if err != nil {
+							t.Fatal(err)
+						}
+						response += string(body)
+					}
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}, nil
+				}}}}
+				bot.handleButton(session, &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+					ID: "id", AppID: "app", Token: "test", Type: discordgo.InteractionMessageComponent,
+					User: &discordgo.User{ID: userID},
+					Data: discordgo.MessageComponentInteractionData{CustomID: action.prefix + "receipt-button"},
+				}})
+				expected := action.expected
+				if userID != "owner" {
+					expected = "Receipt not found for your user."
+				}
+				if !strings.Contains(response, expected) {
+					t.Fatalf("expected %q in %s", expected, response)
+				}
+			})
+		}
+	}
+}

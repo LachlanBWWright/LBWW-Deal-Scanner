@@ -192,7 +192,7 @@ func TestAgentAuditAndGuardedUndoOfCreate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	content, _, err := bot.prepareAgentPreview("owner", changes, old, receipt.Token)
+	content, _, _, err := bot.prepareAgentPreview("owner", changes, old, receipt.Token)
 	if err != nil || !strings.Contains(content, "removes") {
 		t.Fatalf("undo warning: %s %v", content, err)
 	}

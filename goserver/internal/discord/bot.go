@@ -125,6 +125,8 @@ func (b *Bot) handleInteraction(s *discordgo.Session, i *discordgo.InteractionCr
 	switch i.Type {
 	case discordgo.InteractionApplicationCommand:
 		b.handleCommand(s, i)
+	case discordgo.InteractionModalSubmit:
+		b.handleQueryEditSubmit(s, i)
 	case discordgo.InteractionMessageComponent:
 		b.handleButton(s, i)
 	}
