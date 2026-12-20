@@ -18,6 +18,7 @@ import (
 	"dealscanner/internal/config"
 	"dealscanner/internal/db/query"
 	"dealscanner/internal/discord"
+	"dealscanner/internal/gameupdates"
 	"dealscanner/internal/models"
 	"dealscanner/internal/notifications"
 	"dealscanner/internal/ozbargain"
@@ -95,6 +96,8 @@ func main() {
 		log.Printf("Failed to start Discord Bot: %v", err)
 	}
 	defer bot.Close()
+	stopGameUpdates := startGameUpdates(ctx, cfg, bot)
+	defer stopGameUpdates()
 	if cfg.ErrorChannelId != "" {
 		if err := bot.SendError(cfg.ErrorChannelId, discord.BuildStartupMessage(cfg)); err != nil {
 			log.Printf("Failed to send Discord startup message: %v", err)
@@ -128,21 +131,16 @@ func main() {
 	runner.RegisterScanner(scanners.NewCsMarketScanner(queryClient))
 
 	// Reporting and cleanup run only between scan passes, never alongside them.
-	nextPrune := time.Time{}
+	// Retention, VACUUM and the free-space floor run here; a pass is skipped
+	// when the database volume is still too full to write safely.
+	databasePath, _ := models.LocalSQLitePath(cfg.DatabaseUrl)
+	maintenance := newPassMaintenance(queryClient, databasePath, cfg.DiskMinFreeMB, query.RetentionPolicy{
+		ObservationRetention: time.Duration(cfg.RetentionObservationDays) * 24 * time.Hour,
+		ListingRetention:     time.Duration(cfg.RetentionListingDays) * 24 * time.Hour,
+		TtlRetention:         time.Duration(cfg.RetentionTtlDays) * 24 * time.Hour,
+	}, cfg.RetentionPruneHours, cfg.RetentionEnabled)
 	runner.SetBetweenPassesHook(func(passCtx context.Context) error {
-		var maintenanceErr error
-		if cfg.RetentionEnabled && !time.Now().Before(nextPrune) {
-			result, err := queryClient.PruneDatabase(passCtx, time.Now().UTC(), query.RetentionPolicy{
-				ObservationRetention: time.Duration(cfg.RetentionObservationDays) * 24 * time.Hour,
-				ListingRetention:     time.Duration(cfg.RetentionListingDays) * 24 * time.Hour,
-				TtlRetention:         time.Duration(cfg.RetentionTtlDays) * 24 * time.Hour,
-			})
-			log.Printf("Between-pass retention: %+v", result)
-			maintenanceErr = err
-			if err == nil && !result.Pending {
-				nextPrune = time.Now().Add(time.Duration(cfg.RetentionPruneHours) * time.Hour)
-			}
-		}
+		maintenanceErr := maintenance.BetweenPasses(passCtx)
 		if evidence != nil {
 			maintenanceErr = errors.Join(maintenanceErr, evidence.RefreshIfDue(passCtx, 15*time.Minute))
 		}
@@ -390,4 +388,33 @@ func startSkinMarkets(ctx context.Context, cfg *config.Config, provider *notific
 			log.Printf("Close skin market store: %v", err)
 		}
 	}
+}
+
+func startGameUpdates(ctx context.Context, cfg *config.Config, bot *discord.Bot) func() {
+	channelID := strings.TrimSpace(os.Getenv("GAME_UPDATES_CHANNEL_ID"))
+	enabled, _ := strconv.ParseBool(os.Getenv("GAME_UPDATES_ENABLED"))
+	if !enabled && channelID == "" {
+		return func() {}
+	}
+	statePath := filepath.Join("data", "game-updates.json")
+	if source, err := models.LocalSQLitePath(cfg.DatabaseUrl); err == nil {
+		statePath = filepath.Join(filepath.Dir(source), "game-updates.json")
+	}
+	prepare, send := bot.GameUpdateSender(channelID)
+	tracker, err := gameupdates.New(statePath, send)
+	if err != nil {
+		log.Printf("Game update tracker disabled: %v", err)
+		return func() {}
+	}
+	workerCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := prepare(workerCtx); err != nil && workerCtx.Err() == nil {
+			log.Printf("Game update tracker channel setup: %v", err)
+		}
+		tracker.Run(workerCtx)
+	}()
+	log.Print("Game update tracker enabled for Team Fortress 2 and Counter-Strike 2")
+	return func() { cancel(); <-done }
 }

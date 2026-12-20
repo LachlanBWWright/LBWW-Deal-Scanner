@@ -2,6 +2,7 @@ package scanners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -23,6 +24,12 @@ type verboseLogSender interface {
 	SendVerboseLog(channelID, message string) error
 }
 
+type verboseScanReport struct {
+	scanner string
+	channel string
+	body    string
+}
+
 type scanInsightProvider interface {
 	ScanInsights() []string
 }
@@ -31,20 +38,22 @@ const statusUpdateInterval = 20 * time.Second
 const minimumScanCycleDuration = 30 * time.Second
 const DefaultScanTimeout = 3 * time.Minute
 const runtimeStateFlushIntervalCycles = 10
+const maxVerboseScanReportRunes = 1800
 
 type Runner struct {
-	cfg           *config.Config
-	dbClient      *qry.Query
-	stateManager  *runtime.StateManager
-	notifService  *notifications.NotificationService
-	statusSetter  StatusSetter
-	verboseLogs   verboseLogSender
-	scanners      []Scanner
-	scanTimeout   time.Duration
-	statusMu      sync.Mutex
-	scanMu        sync.Mutex
-	previousScan  *scanStatusResult
-	betweenPasses func(context.Context) error
+	cfg            *config.Config
+	dbClient       *qry.Query
+	stateManager   *runtime.StateManager
+	notifService   *notifications.NotificationService
+	statusSetter   StatusSetter
+	verboseReports chan verboseScanReport
+	scanners       []Scanner
+	scanTimeout    time.Duration
+	statusMu       sync.Mutex
+	scanMu         sync.Mutex
+	activeScans    sync.Map // Keyed by scanner name until Scan actually returns.
+	previousScan   *scanStatusResult
+	betweenPasses  func(context.Context) error
 }
 
 type scanTimeoutError struct {
@@ -78,15 +87,25 @@ func NewRunner(
 	if sender, ok := statusSetter.(verboseLogSender); ok {
 		verboseLogs = sender
 	}
-	return &Runner{
+	runner := &Runner{
 		cfg:          cfg,
 		dbClient:     dbClient,
 		stateManager: stateManager,
 		notifService: notifService,
 		statusSetter: statusSetter,
-		verboseLogs:  verboseLogs,
 		scanTimeout:  DefaultScanTimeout,
 	}
+	if verboseLogs != nil && cfg.VerboseLogChannelId != "" {
+		runner.verboseReports = make(chan verboseScanReport, 8)
+		go func() {
+			for report := range runner.verboseReports {
+				if err := verboseLogs.SendVerboseLog(report.channel, report.body); err != nil {
+					log.Printf("Discord scan report delivery failed scanner=%q: %v", report.scanner, err)
+				}
+			}
+		}()
+	}
+	return runner
 }
 
 func (r *Runner) RegisterScanner(s Scanner) {
@@ -97,12 +116,24 @@ func (r *Runner) RegisterScanner(s Scanner) {
 // excludes every scheduled and manual scan, including its database work.
 func (r *Runner) SetBetweenPassesHook(hook func(context.Context) error) { r.betweenPasses = hook }
 
-func (r *Runner) preparePass(ctx context.Context) {
-	if r.betweenPasses != nil {
-		if err := r.betweenPasses(ctx); err != nil {
-			log.Printf("Between-pass maintenance: %v", err)
-		}
+// ErrPassSkipped lets a between-passes hook stop the pass that follows it, for
+// example when the database volume lacks space and writes would only fail.
+var ErrPassSkipped = errors.New("scan pass skipped")
+
+// preparePass runs the hook and reports whether the pass should proceed.
+func (r *Runner) preparePass(ctx context.Context) bool {
+	if r.betweenPasses == nil {
+		return true
 	}
+	err := r.betweenPasses(ctx)
+	if errors.Is(err, ErrPassSkipped) {
+		log.Printf("Scan pass skipped: %v", err)
+		return false
+	}
+	if err != nil {
+		log.Printf("Between-pass maintenance: %v", err)
+	}
+	return true
 }
 
 func (r *Runner) Start(ctx context.Context) {
@@ -233,8 +264,7 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 	// background loop and amplify SQLite contention or browser load.
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	r.preparePass(ctx)
-	if ctx.Err() != nil {
+	if !r.preparePass(ctx) || ctx.Err() != nil {
 		return
 	}
 
@@ -251,7 +281,6 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 		notifs, err := r.scanWithTimedStatus(ctx, sc)
 		if err != nil {
 			log.Printf("Scanner %q encountered an error: %v", sc.Name(), err)
-			continue
 		}
 
 		if len(notifs) > 0 {
@@ -294,8 +323,7 @@ func (r *Runner) publish(ctx context.Context, notifs []notifications.AppNotifica
 func (r *Runner) RunManualScanOnce(ctx context.Context) {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	r.preparePass(ctx)
-	if ctx.Err() != nil {
+	if !r.preparePass(ctx) || ctx.Err() != nil {
 		return
 	}
 
@@ -307,7 +335,6 @@ func (r *Runner) RunManualScanOnce(ctx context.Context) {
 		notifs, err := r.scanWithTimedStatus(ctx, sc)
 		if err != nil {
 			log.Printf("[Manual] Scanner %q failed: %v", sc.Name(), err)
-			continue
 		}
 		if len(notifs) > 0 {
 			r.publish(ctx, notifs)
@@ -377,7 +404,7 @@ func (r *Runner) sendVerboseScanLog(
 	notifs []notifications.AppNotification,
 	scanErr error,
 ) {
-	if r.verboseLogs == nil || r.cfg.VerboseLogChannelId == "" {
+	if r.verboseReports == nil {
 		return
 	}
 
@@ -389,7 +416,7 @@ func (r *Runner) sendVerboseScanLog(
 	if scanErr != nil {
 		fmt.Fprintf(&report, "\nError: %v", scanErr)
 	}
-	if provider, ok := scanner.(scanInsightProvider); ok {
+	if provider, ok := scanner.(scanInsightProvider); ok && scanErr == nil {
 		insights := provider.ScanInsights()
 		if len(insights) > 0 {
 			report.WriteString("\n\n**Scanner details**")
@@ -399,7 +426,8 @@ func (r *Runner) sendVerboseScanLog(
 		}
 	}
 
-	for index, notification := range notifs {
+	const maxReportMatches = 25
+	for index, notification := range notifs[:min(len(notifs), maxReportMatches)] {
 		fmt.Fprintf(&report, "\n\n%d. %s", index+1, notification.Title)
 		if notification.Price != nil {
 			fmt.Fprintf(&report, " — $%.2f", *notification.Price)
@@ -409,9 +437,25 @@ func (r *Runner) sendVerboseScanLog(
 		}
 	}
 
-	if err := r.verboseLogs.SendVerboseLog(r.cfg.VerboseLogChannelId, report.String()); err != nil {
-		log.Printf("Failed to send verbose scan log for %q: %v", scanner.Name(), err)
+	if len(notifs) > maxReportMatches {
+		fmt.Fprintf(&report, "\n\n%d more matches omitted from this report.", len(notifs)-maxReportMatches)
 	}
+	reportBody := truncateVerboseScanReport(report.String())
+	select {
+	case r.verboseReports <- verboseScanReport{scanner: scanner.Name(), channel: r.cfg.VerboseLogChannelId, body: reportBody}:
+	default:
+		log.Printf("Discord scan report queue full scanner=%q; report dropped", scanner.Name())
+	}
+}
+
+func truncateVerboseScanReport(message string) string {
+	runes := []rune(message)
+	if len(runes) <= maxVerboseScanReportRunes {
+		return message
+	}
+	suffix := []rune("\n… Further matches and details are omitted from this summary.")
+	keep := maxVerboseScanReportRunes - len(suffix)
+	return string(runes[:keep]) + string(suffix)
 }
 
 type scanResult struct {
@@ -423,35 +467,50 @@ func (r *Runner) runScannerWithTimeout(
 	ctx context.Context,
 	sc Scanner,
 ) ([]notifications.AppNotification, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name := sc.Name()
+	if _, running := r.activeScans.LoadOrStore(name, struct{}{}); running {
+		return nil, fmt.Errorf("skipped scanner %q because its previous scan is still stopping", name)
+	}
 	scanCtx, cancelScan := context.WithTimeout(ctx, r.scanTimeout)
 	defer cancelScan()
 
 	result := make(chan scanResult, 1)
 	go func() {
+		started := time.Now()
 		notifs, err := sc.Scan(scanCtx)
+		r.activeScans.Delete(name)
+		if scanCtx.Err() != nil {
+			log.Printf("Scanner %q exited after cancellation (elapsed %s)", name, time.Since(started).Round(time.Millisecond))
+		}
 		result <- scanResult{notifications: notifs, err: err}
 	}()
 
 	select {
 	case completed := <-result:
-		return completed.notifications, completed.err
+		if scanCtx.Err() == nil {
+			return completed.notifications, completed.err
+		}
 	case <-scanCtx.Done():
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
-		timeoutErr := scanTimeoutError{
-			scanner: sc.Name(),
-			timeout: r.scanTimeout,
-		}
-		r.notifService.Publish(context.WithoutCancel(ctx), notifications.AppNotification{
-			Kind:    "error",
-			Source:  sc.Name(),
-			Message: "Warning: " + timeoutErr.Error() + ". The scan was cancelled.",
-			Tags:    []string{"warning", "scan-timeout"},
-		})
-		return nil, timeoutErr
 	}
+
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	timeoutErr := scanTimeoutError{
+		scanner: sc.Name(),
+		timeout: r.scanTimeout,
+	}
+	r.notifService.Publish(context.WithoutCancel(ctx), notifications.AppNotification{
+		Kind:    "error",
+		Source:  sc.Name(),
+		Message: "Warning: " + timeoutErr.Error() + ". Cancellation was requested.",
+		Tags:    []string{"warning", "scan-timeout"},
+	})
+	return nil, timeoutErr
 }
 
 func (r *Runner) getPreviousScanResult() *scanStatusResult {

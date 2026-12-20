@@ -187,3 +187,68 @@ func TestRunScannerWithTimeoutDoesNotWarnWhenParentContextIsCancelled(t *testing
 	case <-time.After(20 * time.Millisecond):
 	}
 }
+
+type stalledScanner struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s stalledScanner) Name() string { return "stalled" }
+
+func (s stalledScanner) Scan(context.Context) ([]notifications.AppNotification, error) {
+	s.started <- struct{}{}
+	<-s.release
+	return nil, nil
+}
+
+func TestTimedOutScannerDoesNotStartAgainWhileStillRunning(t *testing.T) {
+	scanner := stalledScanner{started: make(chan struct{}, 2), release: make(chan struct{})}
+	defer close(scanner.release)
+	runner := &Runner{
+		scanTimeout:  10 * time.Millisecond,
+		notifService: notifications.NewNotificationService(nil),
+	}
+	_, firstErr := runner.runScannerWithTimeout(context.Background(), scanner)
+	var timeout scanTimeoutError
+	if !errors.As(firstErr, &timeout) {
+		t.Fatalf("expected first scan to time out, got %v", firstErr)
+	}
+	_, secondErr := runner.runScannerWithTimeout(context.Background(), scanner)
+	if errors.As(secondErr, &timeout) || secondErr == nil || len(scanner.started) != 1 {
+		t.Fatalf("expected the second scan to be skipped, got %v with %d starts", secondErr, len(scanner.started))
+	}
+}
+
+type stalledVerboseSender struct {
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s stalledVerboseSender) SetStatus(string) {}
+
+func (s stalledVerboseSender) SendVerboseLog(string, string) error {
+	close(s.started)
+	<-s.release
+	return nil
+}
+
+func TestVerboseReportDoesNotBlockScanRunner(t *testing.T) {
+	sender := stalledVerboseSender{started: make(chan struct{}), release: make(chan struct{})}
+	defer close(sender.release)
+	runner := NewRunner(&config.Config{VerboseLogChannelId: "reports"}, nil, nil, nil, sender)
+	returned := make(chan struct{})
+	go func() {
+		runner.sendVerboseScanLog(blockingScanner{name: "Ebay"}, time.Second, nil, nil)
+		close(returned)
+	}()
+	select {
+	case <-sender.started:
+	case <-time.After(time.Second):
+		t.Fatal("report delivery did not start")
+	}
+	select {
+	case <-returned:
+	case <-time.After(time.Second):
+		t.Fatal("Discord delivery blocked the scan runner")
+	}
+}

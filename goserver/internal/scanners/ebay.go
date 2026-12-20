@@ -2,11 +2,14 @@ package scanners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	qry "dealscanner/internal/db/query"
@@ -16,8 +19,17 @@ import (
 )
 
 type EbayScanner struct {
-	dbClient *qry.Query
+	dbClient  *qry.Query
+	mu        sync.Mutex
+	nextQuery int
+	insights  []string
 }
+
+const (
+	ebayMaxQueriesPerPass = 30
+	ebayPassBudget        = 120 * time.Second
+	ebayPageTimeout       = 15 * time.Second
+)
 
 func NewEbayScanner(dbClient *qry.Query) *EbayScanner {
 	return &EbayScanner{dbClient: dbClient}
@@ -27,22 +39,77 @@ func (e *EbayScanner) Name() string {
 	return "Ebay"
 }
 
+func (e *EbayScanner) ScanInsights() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]string(nil), e.insights...)
+}
+
 func (e *EbayScanner) Scan(ctx context.Context) ([]notifications.AppNotification, error) {
 	queries, err := e.dbClient.ListSavedQueries(ctx, "ebay")
 	if err != nil {
 		return nil, err
 	}
+	sort.Slice(queries, func(i, j int) bool { return queries[i].QueryId < queries[j].QueryId })
+
+	e.mu.Lock()
+	e.insights = nil
+	start := 0
+	if len(queries) > 0 {
+		start = e.nextQuery % len(queries)
+	}
+	e.mu.Unlock()
 
 	var notifs []notifications.AppNotification
+	processed := 0
+	failed := 0
+	startedAt := time.Now()
+	defer func() {
+		if len(queries) == 0 {
+			return
+		}
+		e.mu.Lock()
+		next := e.nextQuery
+		e.insights = []string{fmt.Sprintf(
+			"Scanned %d of %d saved eBay searches this pass; the next pass resumes at search %d.",
+			processed,
+			len(queries),
+			next+1,
+		)}
+		if failed > 0 {
+			e.insights = append(e.insights, fmt.Sprintf("%d search pages failed and will be retried in a later pass.", failed))
+		}
+		e.mu.Unlock()
+	}()
 
-	for _, item := range queries {
+	for offset := 0; offset < len(queries) && offset < ebayMaxQueriesPerPass; offset++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if time.Since(startedAt) >= ebayPassBudget {
+			break
+		}
+		index := (start + offset) % len(queries)
+		item := queries[index]
+		e.mu.Lock()
+		e.nextQuery = (index + 1) % len(queries)
+		e.mu.Unlock()
+		processed++
 		if item.Url == nil {
 			continue
 		}
 
 		listings, err := e.scrapeEbay(ctx, *item.Url)
 		if err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var startupErr browserStartupError
+			if errors.As(err, &startupErr) {
+				return notifs, err
+			}
 			log.Printf("eBay scrape failed for URL %s: %v", *item.Url, err)
+			failed++
 			continue
 		}
 
@@ -116,7 +183,7 @@ func sleepWithContext(ctx context.Context, duration time.Duration) bool {
 }
 
 func (e *EbayScanner) scrapeEbay(ctx context.Context, url string) ([]qry.DiscoveredListing, error) {
-	doc, err := scrapeUrlWithBrowser(ctx, url)
+	doc, err := scrapeUrlWithBrowserTimeout(ctx, url, ebayPageTimeout)
 	if err != nil {
 		return nil, err
 	}

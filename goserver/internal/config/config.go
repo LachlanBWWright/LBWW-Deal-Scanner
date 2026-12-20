@@ -55,6 +55,9 @@ type Config struct {
 	RetentionObservationDays int
 	RetentionListingDays     int
 	RetentionTtlDays         int
+	// DiskMinFreeMB is the free space the database volume must keep. Below it,
+	// between-pass maintenance prunes and reclaims space, and scan passes are skipped.
+	DiskMinFreeMB int
 
 	// Discord / Globals defaults
 	BotClientId    string
@@ -190,6 +193,7 @@ func LoadConfig() *Config {
 		RetentionObservationDays: getEnvInt("RETENTION_OBSERVATION_DAYS", 7),
 		RetentionListingDays:     getEnvInt("RETENTION_LISTING_DAYS", 7),
 		RetentionTtlDays:         getEnvInt("RETENTION_TTL_DAYS", 7),
+		DiskMinFreeMB:            getEnvInt("DISK_MIN_FREE_MB", 2048),
 
 		BotClientId:    os.Getenv("BOT_CLIENT_ID"),
 		DiscordGuildId: os.Getenv("DISCORD_GUILD_ID"),

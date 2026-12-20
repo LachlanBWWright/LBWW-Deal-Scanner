@@ -2,6 +2,7 @@ package scanners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -45,6 +46,9 @@ func (s *GumtreeScanner) Scan(ctx context.Context) ([]notifications.AppNotificat
 	now := time.Now().UTC()
 
 	for _, item := range queries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if item.Url == nil {
 			continue
 		}
@@ -53,6 +57,13 @@ func (s *GumtreeScanner) Scan(ctx context.Context) ([]notifications.AppNotificat
 
 		listings, err := s.scrapeGumtree(ctx, *item.Url)
 		if err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var startupErr browserStartupError
+			if errors.As(err, &startupErr) {
+				return notifs, err
+			}
 			log.Printf("Gumtree scrape failed for URL %s: %v", *item.Url, err)
 			continue
 		}

@@ -123,7 +123,7 @@ func (s *CsMarketScanner) fetchSteamCsMarketListing(ctx context.Context, itemUrl
 		return nil, fmt.Errorf("steam returned status: %d", resp.StatusCode)
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := readSteamListingBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}
@@ -236,4 +236,17 @@ func (s *CsMarketScanner) fetchSteamItemInfo(ctx context.Context, itemUrl string
 	}
 
 	return &res, nil
+}
+
+const maxSteamListingBytes = 4 * 1024 * 1024
+
+func readSteamListingBody(body io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(body, maxSteamListingBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxSteamListingBytes {
+		return nil, fmt.Errorf("Steam listing response exceeds %d bytes", maxSteamListingBytes)
+	}
+	return data, nil
 }

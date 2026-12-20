@@ -2,6 +2,7 @@ package query
 
 import (
 	"context"
+	"fmt"
 	"time"
 )
 
@@ -83,4 +84,27 @@ func yieldMaintenanceWriter(ctx context.Context) error {
 	case <-timer.C:
 		return nil
 	}
+}
+
+// DatabaseFreeBytes reports pages SQLite holds free inside the database file.
+// Pruned rows leave these pages behind; they are reused but do not shrink the file.
+func (q *Query) DatabaseFreeBytes(ctx context.Context) (int64, error) {
+	var pageSize, freePages int64
+	if err := q.db.WithContext(ctx).Raw("PRAGMA page_size").Scan(&pageSize).Error; err != nil {
+		return 0, fmt.Errorf("read page size: %w", err)
+	}
+	if err := q.db.WithContext(ctx).Raw("PRAGMA freelist_count").Scan(&freePages).Error; err != nil {
+		return 0, fmt.Errorf("read free pages: %w", err)
+	}
+	return pageSize * freePages, nil
+}
+
+// VacuumDatabase rewrites the database file, returning free pages to the volume.
+// It needs roughly the database's size in free space while it runs, and must be
+// called between scan passes.
+func (q *Query) VacuumDatabase(ctx context.Context) error {
+	if err := q.db.WithContext(ctx).Exec("VACUUM").Error; err != nil {
+		return fmt.Errorf("vacuum database: %w", err)
+	}
+	return nil
 }

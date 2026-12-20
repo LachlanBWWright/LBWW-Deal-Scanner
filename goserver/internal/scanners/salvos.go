@@ -2,6 +2,7 @@ package scanners
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -46,6 +47,9 @@ func (s *SalvosScanner) Scan(ctx context.Context) ([]notifications.AppNotificati
 	now := time.Now().UTC()
 
 	for _, item := range queries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if item.Name == nil {
 			continue
 		}
@@ -54,6 +58,13 @@ func (s *SalvosScanner) Scan(ctx context.Context) ([]notifications.AppNotificati
 
 		listings, err := s.scrapeSalvos(ctx, *item.Name)
 		if err != nil {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			var startupErr browserStartupError
+			if errors.As(err, &startupErr) {
+				return notifs, err
+			}
 			log.Printf("Salvos scrape failed for query %s: %v", *item.Name, err)
 			continue
 		}

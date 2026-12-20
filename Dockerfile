@@ -32,7 +32,7 @@ COPY goserver/ ./
 # Build the binary with CGO enabled
 ENV CGO_ENABLED=1
 ENV CC=musl-gcc
-RUN go build -tags "musl sqlite_fts5" -ldflags="-linkmode external -extldflags -static -w -s" -o dealscanner cmd/dealscanner/main.go
+RUN go build -tags "musl sqlite_fts5" -ldflags="-linkmode external -extldflags -static -w -s" -o dealscanner ./cmd/dealscanner
 RUN go build -tags "musl sqlite_fts5" -ldflags="-linkmode external -extldflags -static -w -s" -o migrate-db cmd/migrate-db/main.go
 
 # Stage 4: Run the application

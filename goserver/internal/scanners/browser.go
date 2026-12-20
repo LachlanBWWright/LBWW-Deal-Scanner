@@ -3,6 +3,8 @@ package scanners
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"strings"
 	"time"
 
@@ -12,6 +14,34 @@ import (
 )
 
 const systemChromiumPath = "/usr/bin/chromium"
+
+// Scheduled and temporary scans share the same Chromium capacity.
+var browserScrapeSlot = make(chan struct{}, 1)
+
+// Full Playwright diagnostics include command lines and are useful in the
+// server journal. Scanner errors also reach Discord, so keep those concise.
+var browserDiagnosticLog = log.New(os.Stderr, "", log.LstdFlags)
+
+type browserStartupError struct {
+	stage string
+	cause error
+}
+
+func (e browserStartupError) Error() string {
+	message := e.cause.Error()
+	if strings.Contains(message, "cannot track application process") {
+		return e.stage + ": Ubuntu's Chromium snap could not track the browser process"
+	}
+	summary, _, _ := strings.Cut(message, "\n")
+	return e.stage + ": " + summary
+}
+
+func (e browserStartupError) Unwrap() error { return e.cause }
+
+func browserStartupFailure(stage string, cause error) error {
+	browserDiagnosticLog.Printf("%s: %v", stage, cause)
+	return browserStartupError{stage: stage, cause: cause}
+}
 
 // CleanSelectionText extracts text from a goquery.Selection and normalizes spacing between elements and words.
 func CleanSelectionText(s *goquery.Selection) string {
@@ -38,11 +68,27 @@ func CleanSelectionText(s *goquery.Selection) string {
 // GetPageHTMLWithBrowser launches the best suited browser engine (headless or headed)
 // depending on the target URL to bypass blocks, navigates to the URL, and returns the outer HTML.
 func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.Duration) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case browserScrapeSlot <- struct{}{}:
+		defer func() { <-browserScrapeSlot }()
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	pw, err := playwright.Run()
 	if err != nil {
-		return "", fmt.Errorf("failed to start playwright: %w", err)
+		return "", browserStartupFailure("failed to start Playwright", err)
 	}
 	defer pw.Stop()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	launchTimeout := browserTimeoutMillis(ctx, 30*time.Second)
 
 	var browser playwright.Browser
 	var userAgent string
@@ -50,6 +96,7 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 	if strings.Contains(targetUrl, "ebay.com.au") || strings.Contains(targetUrl, "ebay.com") {
 		browser, err = pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
 			ExecutablePath: playwright.String(systemChromiumPath),
+			Timeout:        playwright.Float(launchTimeout),
 			Headless:       playwright.Bool(true),
 			Args: []string{
 				"--disable-blink-features=AutomationControlled",
@@ -62,6 +109,7 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 		// We launch it off-screen so it is completely invisible to the user
 		browser, err = pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
 			ExecutablePath: playwright.String(systemChromiumPath),
+			Timeout:        playwright.Float(launchTimeout),
 			Headless:       playwright.Bool(false),
 			Args: []string{
 				"--disable-blink-features=AutomationControlled",
@@ -74,6 +122,7 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 		// Default to Chromium in headless mode (e.g. for Salvos)
 		browser, err = pw.Chromium.Launch(playwright.BrowserTypeLaunchOptions{
 			ExecutablePath: playwright.String(systemChromiumPath),
+			Timeout:        playwright.Float(launchTimeout),
 			Headless:       playwright.Bool(true),
 			Args: []string{
 				"--disable-blink-features=AutomationControlled",
@@ -84,9 +133,12 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 	}
 
 	if err != nil {
-		return "", fmt.Errorf("failed to launch browser for %s: %w", targetUrl, err)
+		return "", browserStartupFailure("failed to launch Chromium", err)
 	}
 	defer browser.Close()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 
 	browserCtx, err := browser.NewContext(playwright.BrowserNewContextOptions{
 		UserAgent: playwright.String(userAgent),
@@ -106,16 +158,21 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 		return "", fmt.Errorf("failed to open new page: %w", err)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	_, err = page.Goto(targetUrl, playwright.PageGotoOptions{
 		WaitUntil: playwright.WaitUntilStateLoad,
-		Timeout:   playwright.Float(float64(timeout.Milliseconds())),
+		Timeout:   playwright.Float(browserTimeoutMillis(ctx, timeout)),
 	})
 	if err != nil {
-		return "", fmt.Errorf("failed to navigate to URL %s: %w", targetUrl, err)
+		return "", fmt.Errorf("failed to load page: %w", err)
 	}
 
 	// Sleep 3 seconds to let dynamic content render
-	time.Sleep(3 * time.Second)
+	if !sleepWithContext(ctx, 3*time.Second) {
+		return "", ctx.Err()
+	}
 
 	htmlContent, err := page.Content()
 	if err != nil {
@@ -126,11 +183,23 @@ func GetPageHTMLWithBrowser(ctx context.Context, targetUrl string, timeout time.
 }
 
 func scrapeUrlWithBrowser(ctx context.Context, url string) (*goquery.Document, error) {
-	htmlStr, err := GetPageHTMLWithBrowser(ctx, url, 30*time.Second)
+	return scrapeUrlWithBrowserTimeout(ctx, url, 30*time.Second)
+}
+
+func scrapeUrlWithBrowserTimeout(ctx context.Context, url string, timeout time.Duration) (*goquery.Document, error) {
+	htmlStr, err := GetPageHTMLWithBrowser(ctx, url, timeout)
 	if err != nil {
 		return nil, err
 	}
 	return goquery.NewDocumentFromReader(strings.NewReader(htmlStr))
+}
+
+// Playwright interprets zero as no timeout. Round sub-millisecond budgets up.
+func browserTimeoutMillis(ctx context.Context, limit time.Duration) float64 {
+	if deadline, ok := ctx.Deadline(); ok {
+		limit = min(limit, time.Until(deadline))
+	}
+	return float64(max(1, limit.Milliseconds()))
 }
 
 // CheckBrowser checks if Playwright driver can be initialized and Chromium launched.

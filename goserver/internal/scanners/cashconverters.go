@@ -79,29 +79,14 @@ func (s *CashConvertersScanner) recordCatalogPage(
 	catalogPage ccCatalogPage,
 	elapsed time.Duration,
 ) {
-	pageURL := buildCcCatalogPageURL(sort, page)
-	if s.baseURL != "" {
-		pageURL = s.getBaseURL() + "/c3api/search/results?Sort=" + string(sort) + "&page=" + fmt.Sprint(page) + "&query="
-	}
 	s.insights = append(s.insights, fmt.Sprintf(
-		"\n**Catalog %s page %d** — %d items returned (%d reported total), request took %s\n%s",
+		"Catalog %s page %d — %d items returned (%d reported total), request took %s",
 		sort,
 		page,
 		len(catalogPage.Summaries),
 		catalogPage.TotalItems,
 		elapsed.Round(time.Millisecond),
-		pageURL,
 	))
-	for _, item := range catalogPage.Summaries {
-		s.insights = append(s.insights, fmt.Sprintf(
-			"• %s — $%.2f item + $%.2f shipping ($%.2f total)\n%s",
-			item.Title,
-			item.Price,
-			item.Shipping,
-			item.TotalPrice,
-			item.CanonicalURL,
-		))
-	}
 }
 
 func (s *CashConvertersScanner) Scan(ctx context.Context) ([]notifications.AppNotification, error) {

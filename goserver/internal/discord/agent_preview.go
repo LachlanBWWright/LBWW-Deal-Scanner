@@ -136,6 +136,8 @@ func agentChangeReview(change agentChange, old query.QueryItem) (string, error) 
 	return strings.Join(lines, "\n"), nil
 }
 
+const maxPendingAgentPreviews = 32
+
 func (b *Bot) prepareAgentPreview(userID string, changes agentChanges, old []query.QueryItem, undoOf string) (string, []byte, string, error) {
 	if len(changes.Changes) != len(old) {
 		return "", nil, "", fmt.Errorf("preview inputs do not match")
@@ -183,6 +185,10 @@ func (b *Bot) prepareAgentPreview(userID string, changes agentChanges, old []que
 		if time.Now().After(pending.Expires) {
 			delete(b.agentPending, key)
 		}
+	}
+	if len(b.agentPending) >= maxPendingAgentPreviews {
+		b.agentMu.Unlock()
+		return "", nil, "", fmt.Errorf("too many previews awaiting approval; apply an existing preview or wait for it to expire")
 	}
 	b.agentPending[token] = pendingAgentImport{UserID: userID, Changes: changes, Expires: time.Now().Add(15 * time.Minute), UndoOf: undoOf}
 	b.agentMu.Unlock()

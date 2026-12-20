@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -116,13 +115,25 @@ func matchesPhraseFilters(text string, requiredPhrases, excludePhrases interface
 	return true
 }
 
+var temporaryScanSlot = make(chan struct{}, 1)
+
 func RunTemporaryScan(ctx context.Context, qType string, payload map[string]interface{}) TemporaryScanResult {
+	if err := ctx.Err(); err != nil {
+		return TemporaryScanResult{Errors: []string{err.Error()}}
+	}
+	select {
+	case temporaryScanSlot <- struct{}{}:
+	default:
+		return TemporaryScanResult{Errors: []string{"A test scan is already running. Try again when it finishes."}}
+	}
 	scanCtx, cancelScan := context.WithTimeout(ctx, DefaultScanTimeout)
 	defer cancelScan()
 
 	result := make(chan TemporaryScanResult, 1)
 	go func() {
-		result <- runTemporaryScan(scanCtx, qType, payload)
+		completed := runTemporaryScan(scanCtx, qType, payload)
+		<-temporaryScanSlot
+		result <- completed
 	}()
 
 	select {
@@ -745,7 +756,7 @@ func collectCsMarketItems(ctx context.Context, itemUrl string, maxPrice, maxFloa
 		return nil, fmt.Errorf("steam returned status: %d", resp.StatusCode)
 	}
 
-	bodyBytes, err := io.ReadAll(resp.Body)
+	bodyBytes, err := readSteamListingBody(resp.Body)
 	if err != nil {
 		return nil, err
 	}

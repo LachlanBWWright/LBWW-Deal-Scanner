@@ -19,8 +19,14 @@ var httpClient = &http.Client{
 	Timeout: 5 * time.Second,
 }
 
-func downloadFile(url string) (*discordgo.File, error) {
-	resp, err := httpClient.Get(url)
+const maxNotificationImageBytes = 4 * 1024 * 1024
+
+func downloadFile(ctx context.Context, url string) (*discordgo.File, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -33,9 +39,13 @@ func downloadFile(url string) (*discordgo.File, error) {
 		return nil, fmt.Errorf("failed to fetch image: status code %d", resp.StatusCode)
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxNotificationImageBytes+1))
 	if err != nil {
 		return nil, err
+	}
+
+	if len(data) > maxNotificationImageBytes {
+		return nil, fmt.Errorf("notification image exceeds %d bytes", maxNotificationImageBytes)
 	}
 
 	name := "image.jpg"
@@ -127,7 +137,7 @@ func (b *Bot) SendDeal(ctx context.Context, channelId, channelMessage, dmMessage
 					},
 				}
 				if imageUrl != nil && *imageUrl != "" {
-					if file, err := downloadFile(*imageUrl); err == nil {
+					if file, err := downloadFile(ctx, *imageUrl); err == nil {
 						dmMsg.Files = []*discordgo.File{file}
 					} else {
 						log.Printf("Failed to download image %s for DM: %v", *imageUrl, err)
@@ -217,7 +227,7 @@ func (b *Bot) SendDeal(ctx context.Context, channelId, channelMessage, dmMessage
 	}
 
 	if imageUrl != nil && *imageUrl != "" {
-		if file, err := downloadFile(*imageUrl); err == nil {
+		if file, err := downloadFile(ctx, *imageUrl); err == nil {
 			msgData.Files = []*discordgo.File{file}
 		} else {
 			log.Printf("Failed to download image %s for public channel: %v", *imageUrl, err)
@@ -233,7 +243,9 @@ func (b *Bot) SendError(channelId, message string) error {
 	if b.session == nil {
 		return fmt.Errorf("bot session is not initialized")
 	}
-	_, err := b.session.ChannelMessageSend(channelId, removeMarkdownCodeFences(message))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := b.session.ChannelMessageSend(channelId, removeMarkdownCodeFences(message), discordgo.WithContext(ctx))
 	return err
 }
 
@@ -242,8 +254,10 @@ func (b *Bot) SendVerboseLog(channelID, message string) error {
 	if b.session == nil {
 		return fmt.Errorf("bot session is not initialized")
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
 	for _, chunk := range splitDiscordMessage(removeMarkdownCodeFences(message), 2000) {
-		if _, err := b.session.ChannelMessageSend(channelID, chunk); err != nil {
+		if _, err := b.session.ChannelMessageSend(channelID, chunk, discordgo.WithContext(ctx)); err != nil {
 			return err
 		}
 	}
