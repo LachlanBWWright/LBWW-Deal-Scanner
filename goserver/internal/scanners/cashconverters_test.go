@@ -509,9 +509,9 @@ func TestFetchCcDetailPageAvailabilityIgnoresBodySoldSubstrings(t *testing.T) {
 }
 
 func TestCashConvertersHeadScanContinuesWhenPageHasMixedNewAndSeenItems(t *testing.T) {
-	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "head.db")), &gorm.Config{})
 	if err != nil {
-		t.Fatalf("open memory db: %v", err)
+		t.Fatalf("open test db: %v", err)
 	}
 	if err := gdb.AutoMigrate(
 		&models.SearchQuery{},
@@ -587,9 +587,9 @@ func TestCashConvertersHeadScanContinuesWhenPageHasMixedNewAndSeenItems(t *testi
 }
 
 func TestCashConvertersTruncatedTailSweepDoesNotIncrementSweepID(t *testing.T) {
-	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	gdb, err := gorm.Open(sqlite.Open(filepath.Join(t.TempDir(), "truncated.db")), &gorm.Config{})
 	if err != nil {
-		t.Fatalf("open memory db: %v", err)
+		t.Fatalf("open test db: %v", err)
 	}
 	if err := gdb.AutoMigrate(
 		&models.SearchQuery{},
