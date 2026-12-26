@@ -108,6 +108,41 @@ switch_release "$release"
 sudo -n systemctl start dealscanner
 for attempt in $(seq 1 300); do
   if systemctl is-active --quiet dealscanner && curl --fail --silent --max-time 3 http://127.0.0.1:3000/ >/dev/null; then
+    python3 - "$root" "$release" "$previous" "$backup" <<'PRUNE'
+import os
+import shutil
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+keep_releases = {Path(p).resolve() for p in sys.argv[2:4] if p}
+keep_backups = {Path(sys.argv[4]).resolve()} if sys.argv[4] else set()
+
+releases_dir = root / "releases"
+if releases_dir.is_dir():
+    entries = sorted(
+        (p for p in releases_dir.iterdir() if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in entries[3:]:
+        if old.resolve() not in keep_releases:
+            shutil.rmtree(old, ignore_errors=True)
+
+data_dir = root / "data"
+if data_dir.is_dir():
+    backups = sorted(
+        data_dir.glob("dealscanner.db.backup-*"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for old in backups[3:]:
+        if old.resolve() not in keep_backups:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+PRUNE
     printf 'Release %s is responding. Previous release: %s\n' "$release_id" "$previous"
     exit 0
   fi

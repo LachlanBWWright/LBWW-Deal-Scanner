@@ -39,21 +39,24 @@ const minimumScanCycleDuration = 30 * time.Second
 const DefaultScanTimeout = 3 * time.Minute
 const runtimeStateFlushIntervalCycles = 10
 const maxVerboseScanReportRunes = 1800
+const passSkipNotifyInterval = 30 * time.Minute
 
 type Runner struct {
-	cfg            *config.Config
-	dbClient       *qry.Query
-	stateManager   *runtime.StateManager
-	notifService   *notifications.NotificationService
-	statusSetter   StatusSetter
-	verboseReports chan verboseScanReport
-	scanners       []Scanner
-	scanTimeout    time.Duration
-	statusMu       sync.Mutex
-	scanMu         sync.Mutex
-	activeScans    sync.Map // Keyed by scanner name until Scan actually returns.
-	previousScan   *scanStatusResult
-	betweenPasses  func(context.Context) error
+	cfg                *config.Config
+	dbClient           *qry.Query
+	stateManager       *runtime.StateManager
+	notifService       *notifications.NotificationService
+	statusSetter       StatusSetter
+	verboseReports     chan verboseScanReport
+	scanners           []Scanner
+	scanTimeout        time.Duration
+	statusMu           sync.Mutex
+	scanMu             sync.Mutex
+	activeScans        sync.Map // Keyed by scanner name until Scan actually returns.
+	previousScan       *scanStatusResult
+	passSkipped        bool
+	lastPassSkipNotice time.Time
+	betweenPasses      func(context.Context) error
 }
 
 type scanTimeoutError struct {
@@ -121,19 +124,70 @@ func (r *Runner) SetBetweenPassesHook(hook func(context.Context) error) { r.betw
 var ErrPassSkipped = errors.New("scan pass skipped")
 
 // preparePass runs the hook and reports whether the pass should proceed.
-func (r *Runner) preparePass(ctx context.Context) bool {
+func (r *Runner) preparePass(ctx context.Context) (bool, error) {
 	if r.betweenPasses == nil {
-		return true
+		return true, nil
 	}
 	err := r.betweenPasses(ctx)
 	if errors.Is(err, ErrPassSkipped) {
 		log.Printf("Scan pass skipped: %v", err)
-		return false
+		r.reportPassSkipped(ctx, err)
+		return false, err
 	}
+	r.clearPassSkipped()
 	if err != nil {
-		log.Printf("Between-pass maintenance: %v", err)
+		log.Printf("Warning: between-pass maintenance error: %v", err)
 	}
-	return true
+	return true, nil
+}
+
+func (r *Runner) reportPassSkipped(ctx context.Context, err error) {
+	if r.statusSetter != nil {
+		r.statusSetter.SetStatus(formatPausedStatus(err))
+	}
+	now := time.Now()
+	r.statusMu.Lock()
+	shouldNotify := !r.passSkipped || now.Sub(r.lastPassSkipNotice) >= passSkipNotifyInterval
+	r.passSkipped = true
+	if shouldNotify {
+		r.lastPassSkipNotice = now
+	}
+	r.statusMu.Unlock()
+
+	if shouldNotify && r.notifService != nil {
+		r.notifService.Publish(context.WithoutCancel(ctx), notifications.AppNotification{
+			Kind:    "error",
+			Source:  "Maintenance",
+			Message: fmt.Sprintf("Scan passes paused: %v", err),
+			Tags:    []string{"error", "pass-skipped"},
+		})
+	}
+}
+
+func (r *Runner) clearPassSkipped() {
+	r.statusMu.Lock()
+	wasSkipped := r.passSkipped
+	r.passSkipped = false
+	r.lastPassSkipNotice = time.Time{}
+	r.statusMu.Unlock()
+	if wasSkipped {
+		log.Println("Scan passes resumed after maintenance pause.")
+	}
+}
+
+func formatPausedStatus(err error) string {
+	reason := strings.TrimSpace(err.Error())
+	reason = strings.TrimPrefix(reason, ErrPassSkipped.Error()+":")
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return "Paused: maintenance check failed"
+	}
+	status := "Paused: " + reason
+	runes := []rune(status)
+	if len(runes) > 120 {
+		return string(runes[:117]) + "..."
+	}
+	return status
 }
 
 func (r *Runner) Start(ctx context.Context) {
@@ -209,9 +263,13 @@ func (r *Runner) runLoop(ctx context.Context, maxDuration *time.Duration) {
 		cycleStartedAt := time.Now()
 		record := r.stateManager.BeginScanRun("loop")
 
-		r.runScanPass(ctx, steamScanCnt, csTradeScanCnt)
+		passErr := r.runScanPass(ctx, steamScanCnt, csTradeScanCnt)
 
-		errStr := (*string)(nil)
+		var errStr *string
+		if passErr != nil {
+			msg := passErr.Error()
+			errStr = &msg
+		}
 		r.stateManager.FinishScanRun(record, errStr)
 
 		// Increment scan counters
@@ -258,14 +316,15 @@ func waitForMinimumCycleDuration(ctx context.Context, startedAt time.Time, minim
 	}
 }
 
-func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt int) {
+func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt int) error {
 	// Manual and scheduled/background scans share the same database and browser
 	// resources. Serialize passes so an API-triggered scan cannot overlap the
 	// background loop and amplify SQLite contention or browser load.
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	if !r.preparePass(ctx) || ctx.Err() != nil {
-		return
+	ok, prepErr := r.preparePass(ctx)
+	if !ok || ctx.Err() != nil {
+		return prepErr
 	}
 
 	// Execute registered scanners sequentially.
@@ -288,6 +347,7 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 			r.publish(ctx, notifs)
 		}
 	}
+	return nil
 }
 
 func (r *Runner) publish(ctx context.Context, notifs []notifications.AppNotification) {
@@ -323,11 +383,18 @@ func (r *Runner) publish(ctx context.Context, notifs []notifications.AppNotifica
 func (r *Runner) RunManualScanOnce(ctx context.Context) {
 	r.scanMu.Lock()
 	defer r.scanMu.Unlock()
-	if !r.preparePass(ctx) || ctx.Err() != nil {
+	record := r.stateManager.BeginScanRun("manual")
+	ok, prepErr := r.preparePass(ctx)
+	if !ok || ctx.Err() != nil {
+		var errStr *string
+		if prepErr != nil {
+			msg := prepErr.Error()
+			errStr = &msg
+		}
+		r.stateManager.FinishScanRun(record, errStr)
 		return
 	}
 
-	record := r.stateManager.BeginScanRun("manual")
 	log.Println("Manual scan run started...")
 
 	for _, sc := range r.scanners {

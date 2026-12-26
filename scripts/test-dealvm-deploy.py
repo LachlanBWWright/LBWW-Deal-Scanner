@@ -102,6 +102,27 @@ class ActivationTests(unittest.TestCase):
         self.assertIn("Another deployment", result.stderr)
         self.assertFalse((self.root / "commands").exists())
 
+    def test_success_prunes_old_releases_and_backups(self):
+        for idx in range(1, 5):
+            rel = self.root / "releases" / f"older-{idx}"
+            rel.mkdir()
+            os.utime(rel, (idx * 10, idx * 10))
+            bkp = self.root / "data" / f"dealscanner.db.backup-older-{idx}"
+            bkp.write_text("old-backup")
+            os.utime(bkp, (idx * 10, idx * 10))
+
+        result = self.activate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        remaining_releases = sorted(p.name for p in (self.root / "releases").iterdir() if p.is_dir())
+        remaining_backups = sorted(p.name for p in (self.root / "data").glob("dealscanner.db.backup-*"))
+        self.assertIn("new", remaining_releases)
+        self.assertIn("old", remaining_releases)
+        self.assertLessEqual(len(remaining_releases), 4)
+        self.assertNotIn("older-1", remaining_releases)
+        self.assertIn("dealscanner.db.backup-new", remaining_backups)
+        self.assertEqual(len(remaining_backups), 3)
+        self.assertNotIn("dealscanner.db.backup-older-1", remaining_backups)
+
 
 if __name__ == "__main__":
     unittest.main()
