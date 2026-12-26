@@ -109,13 +109,15 @@ jobs:
           test -f "${database_dir}/dealscanner.db"
           docker rm --force dealscanner-local-sqlite
 
-  publish-image:
+  deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    needs: verify
     runs-on: ubuntu-latest
-    needs: docker
+    concurrency:
+      group: deploy-dealvm
+      cancel-in-progress: false
     permissions:
       contents: read
-      packages: write
 
     steps:
       - uses: actions/checkout@v4
@@ -123,176 +125,11 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract image metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.IMAGE_REPOSITORY }}
-          tags: |
-            type=sha,format=long
-            type=raw,value=latest
-
-      - name: Build and push image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-
-  test-container:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-    needs: publish-image
-    runs-on: ubuntu-latest
-    permissions:
-      packages: read
-
-    steps:
-      - name: Verify smoke test secrets
-        env:
-          BOT_CLIENT_ID: ${{ secrets.BOT_CLIENT_ID }}
-          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          echo "Container smoke test requires repository secrets:"
-          echo "- BOT_CLIENT_ID"
-          echo "- DISCORD_GUILD_ID"
-          echo "- DISCORD_TOKEN"
-          echo "Container smoke test sets these non-secret runtime env vars:"
-          echo "- API_HOST=0.0.0.0"
-          echo "- PORT=3000"
-          echo "- API_SECRET=ci-smoke-test-secret"
-          echo "- ENABLE_TESTING_API=false"
-          echo "- SCHEDULED_SCANNER_MODE=false"
-          echo "- CASH_CONVERTERS=false"
-          echo "- CS_ITEMS=false"
-          echo "- EBAY=false"
-          echo "- GUMTREE=false"
-          echo "- SALVOS=false"
-          echo "- STEAM_QUERY=false"
-
-          if [ -z "${BOT_CLIENT_ID}" ]; then
-            echo "Missing required repository secret: BOT_CLIENT_ID" >&2
-            exit 1
-          fi
-
-          if [ -z "${DISCORD_GUILD_ID}" ]; then
-            echo "Missing required repository secret: DISCORD_GUILD_ID" >&2
-            exit 1
-          fi
-
-          if [ -z "${DISCORD_TOKEN}" ]; then
-            echo "Missing required repository secret: DISCORD_TOKEN" >&2
-            exit 1
-          fi
-
-      - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Pull deployment image
-        env:
-          DEPLOY_IMAGE: ${{ env.IMAGE_REPOSITORY }}
-          DEPLOY_IMAGE_TAG: sha-${{ github.sha }}
-        run: docker pull "${DEPLOY_IMAGE}:${DEPLOY_IMAGE_TAG}"
-
-      - name: Run container for 5 minutes
-        env:
-          DEPLOY_IMAGE: ${{ env.IMAGE_REPOSITORY }}
-          DEPLOY_IMAGE_TAG: sha-${{ github.sha }}
-          BOT_CLIENT_ID: ${{ secrets.BOT_CLIENT_ID }}
-          DISCORD_GUILD_ID: ${{ secrets.DISCORD_GUILD_ID }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-        run: |
-          set -euo pipefail
-
-          database_dir="$(mktemp -d)"
-          trap 'rm -rf "${database_dir}"' EXIT
-
-          docker run --detach \
-            --name dealscanner-smoke \
-            --publish 127.0.0.1:3000:3000 \
-            --mount "type=bind,source=${database_dir},target=/var/lib/dealscanner" \
-            --env DATABASE_URL=file:/var/lib/dealscanner/dealscanner.db \
-            --env API_HOST=0.0.0.0 \
-            --env PORT=3000 \
-            --env API_SECRET=ci-smoke-test-secret \
-            --env ENABLE_TESTING_API=false \
-            --env SCHEDULED_SCANNER_MODE=false \
-            --env CASH_CONVERTERS=false \
-            --env CS_ITEMS=false \
-            --env EBAY=false \
-            --env GUMTREE=false \
-            --env SALVOS=false \
-            --env STEAM_QUERY=false \
-            --env BOT_CLIENT_ID="${BOT_CLIENT_ID}" \
-            --env DISCORD_GUILD_ID="${DISCORD_GUILD_ID}" \
-            --env DISCORD_TOKEN="${DISCORD_TOKEN}" \
-            "${DEPLOY_IMAGE}:${DEPLOY_IMAGE_TAG}"
-
-          cleanup() {
-            docker logs dealscanner-smoke || true
-            docker rm --force dealscanner-smoke || true
-            rm -rf "${database_dir}"
-          }
-          trap cleanup EXIT
-
-          ready=false
-          for _ in $(seq 1 30); do
-            if curl --fail --silent --show-error http://127.0.0.1:3000/ >/dev/null; then
-              ready=true
-              break
-            fi
-            if [ "$(docker inspect --format '{{.State.Running}}' dealscanner-smoke)" != "true" ]; then
-              echo "Container exited before becoming healthy" >&2
-              exit 1
-            fi
-            sleep 2
-          done
-
-          if [ "${ready}" != "true" ]; then
-            echo "Container stayed running but did not serve HTTP within 60 seconds" >&2
-            exit 1
-          fi
-
-          curl --fail --silent --show-error http://127.0.0.1:3000/ >/dev/null
-          sleep 300
-
-          if [ "$(docker inspect --format '{{.State.Running}}' dealscanner-smoke)" != "true" ]; then
-            echo "Container exited during the 5 minute smoke test" >&2
-            exit 1
-          fi
-
-  deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
-    needs: test-container
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: read
-
-    steps:
-      - uses: actions/checkout@v4
-
       - name: Verify deploy secrets
         env:
           ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
           ORACLE_USER: ${{ secrets.ORACLE_USER }}
           ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
-          API_SECRET: ${{ secrets.API_SECRET }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
         run: |
           set -euo pipefail
 
@@ -311,124 +148,36 @@ jobs:
             exit 1
           fi
 
-          for secret_name in API_SECRET DISCORD_TOKEN; do
-            if [ -z "${!secret_name}" ]; then
-              echo "Missing required repository secret: ${secret_name}" >&2
-              exit 1
-            fi
-          done
-
-      - name: Deploy on Oracle VM
+      - name: Deploy native release to dealvm
         env:
-          DEPLOY_IMAGE: ${{ env.IMAGE_REPOSITORY }}
-          DEPLOY_IMAGE_TAG: sha-${{ github.sha }}
           ORACLE_HOST: ${{ secrets.ORACLE_HOST }}
           ORACLE_USER: ${{ secrets.ORACLE_USER }}
           ORACLE_PORT: ${{ secrets.ORACLE_PORT }}
           ORACLE_SSH_KEY: ${{ secrets.ORACLE_SSH_KEY }}
-          API_SECRET: ${{ secrets.API_SECRET }}
-          DISCORD_TOKEN: ${{ secrets.DISCORD_TOKEN }}
-          BOT_CLIENT_ID: ${{ vars.BOT_CLIENT_ID || secrets.BOT_CLIENT_ID }}
-          DISCORD_GUILD_ID: ${{ vars.DISCORD_GUILD_ID || secrets.DISCORD_GUILD_ID }}
-          SCHEDULED_SCANNER_MODE: ${{ vars.SCHEDULED_SCANNER_MODE }}
-          SCHEDULED_SCANNER_DURATION_MS: ${{ vars.SCHEDULED_SCANNER_DURATION_MS }}
-          CASH_CONVERTERS: ${{ vars.CASH_CONVERTERS }}
-          CASH_CONVERTERS_CHANNEL_ID: ${{ vars.CASH_CONVERTERS_CHANNEL_ID }}
-          CASH_CONVERTERS_ROLE_ID: ${{ vars.CASH_CONVERTERS_ROLE_ID }}
-          COMMAND_PERMISSION_ROLE_ID: ${{ vars.COMMAND_PERMISSION_ROLE_ID }}
-          CS_CHANNEL_ID: ${{ vars.CS_CHANNEL_ID }}
-          CS_ITEMS: ${{ vars.CS_ITEMS }}
-          SKIN_MARKETS: ${{ vars.SKIN_MARKETS }}
-          SKIN_MARKETS_NOTIFY: ${{ vars.SKIN_MARKETS_NOTIFY }}
-          SKIN_MARKETS_CHANNEL_ID: ${{ vars.SKIN_MARKETS_CHANNEL_ID }}
-          SKIN_MARKETS_ROLE_ID: ${{ vars.SKIN_MARKETS_ROLE_ID }}
-          SKIN_MARKETS_RULES_FILE: ${{ vars.SKIN_MARKETS_RULES_FILE }}
-          SKIN_MARKETS_DATABASE_PATH: ${{ vars.SKIN_MARKETS_DATABASE_PATH }}
-          SKIN_MARKETS_POLL_SECONDS: ${{ vars.SKIN_MARKETS_POLL_SECONDS }}
-          CSFLOAT_API_KEY: ${{ secrets.CSFLOAT_API_KEY }}
-          DMARKET_PUBLIC_KEY: ${{ secrets.DMARKET_PUBLIC_KEY }}
-          DMARKET_PRIVATE_KEY: ${{ secrets.DMARKET_PRIVATE_KEY }}
-          SKINBARON_API_KEY: ${{ secrets.SKINBARON_API_KEY }}
-          CS_MARKET_CHANNEL_ID: ${{ vars.CS_MARKET_CHANNEL_ID }}
-          CS_MARKET_ROLE_ID: ${{ vars.CS_MARKET_ROLE_ID }}
-          CS_ROLE_ID: ${{ vars.CS_ROLE_ID }}
-          EBAY: ${{ vars.EBAY }}
-          EBAY_CHANNEL_ID: ${{ vars.EBAY_CHANNEL_ID }}
-          EBAY_ROLE_ID: ${{ vars.EBAY_ROLE_ID }}
-          ERROR_CHANNEL_ID: ${{ vars.ERROR_CHANNEL_ID }}
-          GUMTREE: ${{ vars.GUMTREE }}
-          GUMTREE_CHANNEL_ID: ${{ vars.GUMTREE_CHANNEL_ID }}
-          GUMTREE_ROLE_ID: ${{ vars.GUMTREE_ROLE_ID }}
-          SALVOS: ${{ vars.SALVOS }}
-          SALVOS_CHANNEL_ID: ${{ vars.SALVOS_CHANNEL_ID }}
-          SALVOS_ROLE_ID: ${{ vars.SALVOS_ROLE_ID }}
-          STEAM_QUERY: ${{ vars.STEAM_QUERY }}
-          STEAM_QUERY_CHANNEL_ID: ${{ vars.STEAM_QUERY_CHANNEL_ID }}
-          STEAM_QUERY_ROLE_ID: ${{ vars.STEAM_QUERY_ROLE_ID }}
-          GHCR_TOKEN: ${{ github.token }}
-          GHCR_USERNAME: ${{ github.actor }}
+          ORACLE_KNOWN_HOSTS: ${{ secrets.ORACLE_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
 
           port="${ORACLE_PORT:-22}"
           install -m 700 -d "${HOME}/.ssh"
-          printf '%s\n' "${ORACLE_SSH_KEY}" > "${HOME}/.ssh/oracle_deploy_key"
-          chmod 600 "${HOME}/.ssh/oracle_deploy_key"
-          ssh-keyscan -p "${port}" "${ORACLE_HOST}" >> "${HOME}/.ssh/known_hosts"
+          printf '%s\n' "${ORACLE_SSH_KEY}" > "${HOME}/.ssh/dealvm_deploy_key"
+          chmod 600 "${HOME}/.ssh/dealvm_deploy_key"
+          if [ -n "${ORACLE_KNOWN_HOSTS}" ]; then
+            printf '%s\n' "${ORACLE_KNOWN_HOSTS}" > "${HOME}/.ssh/known_hosts"
+          else
+            ssh-keyscan -p "${port}" "${ORACLE_HOST}" > "${HOME}/.ssh/known_hosts"
+          fi
+          chmod 600 "${HOME}/.ssh/known_hosts"
 
-          env_dir="$(mktemp -d)"
-          trap 'rm -rf "${env_dir}"' EXIT
-          {
-            printf 'API_HOST=0.0.0.0\n'
-            printf 'API_PORT=3000\n'
-            printf 'API_SECRET=%s\n' "${API_SECRET}"
-            printf 'ENABLE_TESTING_API=false\n'
-            printf 'DATABASE_URL=file:/var/lib/dealscanner/dealscanner.db\n'
-            printf 'SCHEDULED_SCANNER_MODE=%s\n' "${SCHEDULED_SCANNER_MODE:-false}"
-            printf 'SCHEDULED_SCANNER_DURATION_MS=%s\n' "${SCHEDULED_SCANNER_DURATION_MS:-300000}"
-            printf 'BOT_CLIENT_ID=%s\n' "${BOT_CLIENT_ID}"
-            printf 'DISCORD_GUILD_ID=%s\n' "${DISCORD_GUILD_ID}"
-            printf 'DISCORD_TOKEN=%s\n' "${DISCORD_TOKEN}"
-            printf 'CASH_CONVERTERS=%s\n' "${CASH_CONVERTERS:-false}"
-            printf 'CASH_CONVERTERS_CHANNEL_ID=%s\n' "${CASH_CONVERTERS_CHANNEL_ID}"
-            printf 'CASH_CONVERTERS_ROLE_ID=%s\n' "${CASH_CONVERTERS_ROLE_ID}"
-            printf 'COMMAND_PERMISSION_ROLE_ID=%s\n' "${COMMAND_PERMISSION_ROLE_ID}"
-            printf 'CS_CHANNEL_ID=%s\n' "${CS_CHANNEL_ID}"
-            printf 'CS_ITEMS=%s\n' "${CS_ITEMS:-false}"
-            for key in SKIN_MARKETS SKIN_MARKETS_NOTIFY SKIN_MARKETS_CHANNEL_ID SKIN_MARKETS_ROLE_ID SKIN_MARKETS_RULES_FILE SKIN_MARKETS_DATABASE_PATH SKIN_MARKETS_POLL_SECONDS CSFLOAT_API_KEY DMARKET_PUBLIC_KEY DMARKET_PRIVATE_KEY SKINBARON_API_KEY; do
-              printf '%s=%s\n' "$key" "${!key}"
-            done
-            printf 'CS_MARKET_CHANNEL_ID=%s\n' "${CS_MARKET_CHANNEL_ID}"
-            printf 'CS_MARKET_ROLE_ID=%s\n' "${CS_MARKET_ROLE_ID}"
-            printf 'CS_ROLE_ID=%s\n' "${CS_ROLE_ID}"
-            printf 'EBAY=%s\n' "${EBAY:-false}"
-            printf 'EBAY_CHANNEL_ID=%s\n' "${EBAY_CHANNEL_ID}"
-            printf 'EBAY_ROLE_ID=%s\n' "${EBAY_ROLE_ID}"
-            printf 'ERROR_CHANNEL_ID=%s\n' "${ERROR_CHANNEL_ID}"
-            printf 'GUMTREE=%s\n' "${GUMTREE:-false}"
-            printf 'GUMTREE_CHANNEL_ID=%s\n' "${GUMTREE_CHANNEL_ID}"
-            printf 'GUMTREE_ROLE_ID=%s\n' "${GUMTREE_ROLE_ID}"
-            printf 'SALVOS=%s\n' "${SALVOS:-false}"
-            printf 'SALVOS_CHANNEL_ID=%s\n' "${SALVOS_CHANNEL_ID}"
-            printf 'SALVOS_ROLE_ID=%s\n' "${SALVOS_ROLE_ID}"
-            printf 'STEAM_QUERY=%s\n' "${STEAM_QUERY:-false}"
-            printf 'STEAM_QUERY_CHANNEL_ID=%s\n' "${STEAM_QUERY_CHANNEL_ID}"
-            printf 'STEAM_QUERY_ROLE_ID=%s\n' "${STEAM_QUERY_ROLE_ID}"
-          } > "${env_dir}/app.env"
-          chmod 600 "${env_dir}/app.env"
+          cat > "${HOME}/.ssh/config" <<EOF
+          Host dealvm
+            HostName ${ORACLE_HOST}
+            User ${ORACLE_USER}
+            Port ${port}
+            IdentityFile ${HOME}/.ssh/dealvm_deploy_key
+            IdentitiesOnly yes
+            UserKnownHostsFile ${HOME}/.ssh/known_hosts
+          EOF
+          chmod 600 "${HOME}/.ssh/config"
 
-          ssh_opts=(
-            -i "${HOME}/.ssh/oracle_deploy_key"
-            -p "${port}"
-            -o IdentitiesOnly=yes
-          )
-
-          scp_opts=(
-            -i "${HOME}/.ssh/oracle_deploy_key"
-            -P "${port}"
-            -o IdentitiesOnly=yes
-          )
-
-          ssh "${ssh_opts[@]}" "${ORACLE_USER}@${ORACLE_HOST}" 'sudo mkdir -p /opt/dealscanner && sudo chown "$(id -u):$(id -g)" /opt/dealscanner'
-          scp "${scp_opts[@]}" deploy/oracle/deploy.sh deploy/oracle/docker-compose.prod.yml "${env_dir}/app.env" "${ORACLE_USER}@${ORACLE_HOST}:/opt/dealscanner/"
-          printf '%s\n' "${GHCR_TOKEN}" | ssh "${ssh_opts[@]}" "${ORACLE_USER}@${ORACLE_HOST}" "chmod 600 /opt/dealscanner/app.env && chmod +x /opt/dealscanner/deploy.sh && GHCR_USERNAME='${GHCR_USERNAME}' DEPLOY_IMAGE='${DEPLOY_IMAGE}' DEPLOY_IMAGE_TAG='${DEPLOY_IMAGE_TAG}' /opt/dealscanner/deploy.sh"
+          ./scripts/deploy-dealvm.sh dealvm

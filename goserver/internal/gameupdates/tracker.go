@@ -117,6 +117,9 @@ func (t *Tracker) poll(ctx context.Context, g game) error {
 	if err != nil {
 		return err
 	}
+	if res == nil {
+		return errors.New("Steam returned an empty HTTP response")
+	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("Steam returned HTTP %d", res.StatusCode)
