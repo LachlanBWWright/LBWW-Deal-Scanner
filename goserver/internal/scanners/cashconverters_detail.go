@@ -98,11 +98,7 @@ func (s *CashConvertersScanner) fetchCcDetailPage(ctx context.Context, canonical
 	regSpace := regexp.MustCompile(`\s+`)
 	description = regSpace.ReplaceAllString(description, " ")
 
-	bodyText := strings.ToLower(doc.Find("body").Text())
-	avail := "available"
-	if strings.Contains(bodyText, "sold") || strings.Contains(bodyText, "out of stock") || strings.Contains(bodyText, "no longer available") {
-		avail = "unavailable"
-	}
+	avail := detectCcDetailAvailability(doc)
 
 	var imgUrl string
 	doc.Find("meta[property='og:image']").Each(func(i int, sel *goquery.Selection) {
@@ -120,6 +116,133 @@ func (s *CashConvertersScanner) fetchCcDetailPage(ctx context.Context, canonical
 		StatusCode:   resp.StatusCode,
 		IsMissing:    avail == "unavailable",
 	}, nil
+}
+
+func detectCcDetailAvailability(doc *goquery.Document) string {
+	// 1. Check structured availability metadata first.
+	structured := ""
+	doc.Find("meta[property='product:availability'], meta[name='availability'], [itemprop='availability']").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
+		raw := ""
+		if content, ok := sel.Attr("content"); ok && strings.TrimSpace(content) != "" {
+			raw = content
+		} else if href, ok := sel.Attr("href"); ok && strings.TrimSpace(href) != "" {
+			raw = href
+		} else {
+			raw = sel.Text()
+		}
+		normalized := strings.ToLower(strings.TrimSpace(raw))
+		if normalized == "" {
+			return true
+		}
+		if isUnavailableStatusText(normalized) {
+			structured = "unavailable"
+			return false
+		}
+		if strings.Contains(normalized, "instock") || strings.Contains(normalized, "in stock") || normalized == "available" {
+			structured = "available"
+			return false
+		}
+		return true
+	})
+	if structured != "" {
+		return structured
+	}
+
+	// 2. Check dedicated stock/status elements (never full <body> text, which
+	// includes seller descriptions like "sold as is", footers, and inline scripts).
+	statusFound := ""
+	doc.Find(".product-detail__status, .product-status, .stock-status, .availability, .sold-badge, .out-of-stock, .product-unavailable, [data-availability], [data-stock-status]").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
+		for _, attr := range []string{"data-availability", "data-stock-status"} {
+			if val, ok := sel.Attr(attr); ok {
+				if isUnavailableStatusText(strings.ToLower(strings.TrimSpace(val))) {
+					statusFound = "unavailable"
+					return false
+				}
+			}
+		}
+		text := strings.ToLower(strings.Join(strings.Fields(sel.Text()), " "))
+		if isUnavailableStatusText(text) {
+			statusFound = "unavailable"
+			return false
+		}
+		return true
+	})
+	if statusFound != "" {
+		return statusFound
+	}
+
+	// 3. An enabled purchase CTA indicates the listing is still live.
+	hasActiveBuyCTA := false
+	doc.Find("button, a.btn, input[type='submit'], [role='button']").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
+		if _, disabled := sel.Attr("disabled"); disabled {
+			return true
+		}
+		if strings.EqualFold(sel.AttrOr("aria-disabled", ""), "true") {
+			return true
+		}
+		label := strings.ToLower(strings.Join(strings.Fields(sel.Text()), " "))
+		if label == "" {
+			label = strings.ToLower(strings.TrimSpace(sel.AttrOr("value", "")))
+		}
+		if strings.Contains(label, "add to cart") || strings.Contains(label, "add to bag") || strings.Contains(label, "buy now") {
+			hasActiveBuyCTA = true
+			return false
+		}
+		return true
+	})
+	if hasActiveBuyCTA {
+		return "available"
+	}
+
+	// 4. Check explicit unavailable headings/banners without matching arbitrary
+	// occurrences of the word "sold" inside descriptions or scripts.
+	unavailableBanner := false
+	doc.Find("h1, h2, .alert, .error-message, .empty-state, .product-detail__unavailable").EachWithBreak(func(_ int, sel *goquery.Selection) bool {
+		text := strings.ToLower(strings.Join(strings.Fields(sel.Text()), " "))
+		for _, phrase := range []string{
+			"this item is no longer available",
+			"item is no longer available",
+			"product is no longer available",
+			"this item has been sold",
+			"item has been sold",
+			"sorry, this item is sold",
+			"item is sold",
+			"out of stock",
+		} {
+			if strings.Contains(text, phrase) {
+				unavailableBanner = true
+				return false
+			}
+		}
+		return true
+	})
+	if unavailableBanner {
+		return "unavailable"
+	}
+
+	return "available"
+}
+
+func isUnavailableStatusText(text string) bool {
+	if text == "" {
+		return false
+	}
+	if text == "sold" || text == "sold out" || text == "unavailable" {
+		return true
+	}
+	for _, token := range []string{
+		"outofstock",
+		"out of stock",
+		"soldout",
+		"sold out",
+		"no longer available",
+		"discontinued",
+	} {
+		if strings.Contains(text, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *CashConvertersScanner) processDetailJob(ctx context.Context, job models.CashConvertersDetailJob, now time.Time) (string, string, error) {

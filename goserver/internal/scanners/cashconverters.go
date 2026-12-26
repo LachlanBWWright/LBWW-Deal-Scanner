@@ -14,14 +14,15 @@ import (
 )
 
 const (
-	ccHeadPagesPerPass = 5
-	ccTailPagesPerPass = 10
+	ccHeadPagesPerPass                 = 5
+	ccTailPagesPerPass                 = 10
+	ccConsecutiveEmptyPagesForSweepEnd = 3
 	// Detail work is deliberately bounded. A large durable backlog must drain
 	// over many cycles and never turn one scan into an unbounded batch.
-	ccMaxDetailFetchesPerPass = 8
-	ccDetailWorkers           = 3
+	ccMaxDetailFetchesPerPass = 16
+	ccDetailWorkers           = 4
 	ccDetailJobTimeout        = 20 * time.Second
-	ccMaxMissingChecksPerPass = 3
+	ccMaxMissingChecksPerPass = 6
 	ccRequestMinDelayMs       = 500
 	ccRequestMaxDelayMs       = 1500
 	ccHeadDetailPriority      = 100
@@ -163,7 +164,7 @@ func (s *CashConvertersScanner) Scan(ctx context.Context) ([]notifications.AppNo
 		}
 		state.LastHeadScanAt = &now
 		lastPage := (catalogPage.TotalItems + ccCatalogPageSize - 1) / ccCatalogPageSize
-		if len(catalogPage.Summaries) == 0 || upserted.HadPreviouslySeen ||
+		if len(catalogPage.Summaries) == 0 || len(upserted.NewListingIDs) == 0 ||
 			(catalogPage.TotalItems > 0 && page >= lastPage) {
 			break
 		}
@@ -226,13 +227,24 @@ func (s *CashConvertersScanner) Scan(ctx context.Context) ([]notifications.AppNo
 
 		lastPage := (catalogPage.TotalItems + ccCatalogPageSize - 1) / ccCatalogPageSize
 		reachedReportedEnd := catalogPage.TotalItems > 0 && discovery.page >= lastPage
-		reachedEmptyEnd := len(catalogPage.Summaries) == 0
-		if reachedReportedEnd || reachedEmptyEnd {
+		reachedEmptyEnd := state.ConsecutiveEmptyTailPages >= ccConsecutiveEmptyPagesForSweepEnd
+		completedFullSweep := reachedReportedEnd || (reachedEmptyEnd && (catalogPage.TotalItems == 0 || discovery.page >= lastPage))
+		resetTruncatedSweep := reachedEmptyEnd && !completedFullSweep
+		if completedFullSweep {
 			state.LastSweepCompletedAt = &now
 			state.CurrentSweepID++
 			state.TailNextPage = 1
 			state.ConsecutiveEmptyTailPages = 0
 			justCompletedSweep = true
+		} else if resetTruncatedSweep {
+			log.Printf(
+				"Cash Converters tail sweep hit %d consecutive empty pages at page %d before reported end page %d; resetting cursor without marking missing candidates",
+				state.ConsecutiveEmptyTailPages,
+				discovery.page,
+				lastPage,
+			)
+			state.TailNextPage = 1
+			state.ConsecutiveEmptyTailPages = 0
 		}
 
 		// Persist discovery progress before detail work. Detail requests can consume
@@ -241,7 +253,7 @@ func (s *CashConvertersScanner) Scan(ctx context.Context) ([]notifications.AppNo
 		if err := s.dbClient.UpdateCashConvertersScanState(ctx, state); err != nil {
 			return nil, err
 		}
-		if justCompletedSweep {
+		if justCompletedSweep || resetTruncatedSweep {
 			break
 		}
 

@@ -441,3 +441,201 @@ func TestCashConvertersResumesMissingMarkAfterCheckpointedSweep(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchCcDetailPageAvailabilityIgnoresBodySoldSubstrings(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/shop/item/023500600001":
+			fmt.Fprint(w, `<html>
+				<head>
+					<meta name="description" content="Sold as is with original charger, accessories sold separately">
+				</head>
+				<body>
+					<h1 class="product-title">Nintendo Switch</h1>
+					<p class="product-description">Sold as is in working order.</p>
+					<button type="submit">Add to Cart</button>
+					<script>var labels = { sold: "This item is sold" };</script>
+				</body>
+			</html>`)
+		case "/shop/item/023500600002":
+			fmt.Fprint(w, `<html>
+				<head>
+					<meta property="product:availability" content="OutOfStock">
+				</head>
+				<body>
+					<h1 class="product-title">PlayStation 5</h1>
+				</body>
+			</html>`)
+		case "/shop/item/023500600003":
+			fmt.Fprint(w, `<html>
+				<body>
+					<h1 class="product-title">Xbox Series X</h1>
+					<div class="product-detail__status">Sold</div>
+				</body>
+			</html>`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	scanner := NewCashConvertersScanner(nil)
+	scanner.baseURL = server.URL
+
+	res1, err := scanner.fetchCcDetailPage(context.Background(), "https://www.cashconverters.com.au/shop/item/023500600001")
+	if err != nil {
+		t.Fatalf("fetch live item: %v", err)
+	}
+	if res1.Availability != "available" || res1.IsMissing {
+		t.Fatalf("expected live item with 'sold as is' text to remain available, got availability=%q isMissing=%t", res1.Availability, res1.IsMissing)
+	}
+
+	res2, err := scanner.fetchCcDetailPage(context.Background(), "https://www.cashconverters.com.au/shop/item/023500600002")
+	if err != nil {
+		t.Fatalf("fetch out-of-stock item: %v", err)
+	}
+	if res2.Availability != "unavailable" || !res2.IsMissing {
+		t.Fatalf("expected OutOfStock meta item to be unavailable, got availability=%q isMissing=%t", res2.Availability, res2.IsMissing)
+	}
+
+	res3, err := scanner.fetchCcDetailPage(context.Background(), "https://www.cashconverters.com.au/shop/item/023500600003")
+	if err != nil {
+		t.Fatalf("fetch sold-status item: %v", err)
+	}
+	if res3.Availability != "unavailable" || !res3.IsMissing {
+		t.Fatalf("expected explicit Sold status item to be unavailable, got availability=%q isMissing=%t", res3.Availability, res3.IsMissing)
+	}
+}
+
+func TestCashConvertersHeadScanContinuesWhenPageHasMixedNewAndSeenItems(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open memory db: %v", err)
+	}
+	if err := gdb.AutoMigrate(
+		&models.SearchQuery{},
+		&models.UserQuery{},
+		&models.CashConverters{},
+		&models.CashConvertersFilter{},
+		&models.Globals{},
+		&models.Listing{},
+		&models.ListingObservation{},
+		&models.QueryListingState{},
+		&models.CashConvertersScanState{},
+		&models.CashConvertersListingMeta{},
+		&models.CashConvertersDetailJob{},
+		&models.CashConvertersSearchDoc{},
+		&models.CashConvertersDeletedListing{},
+	); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+
+	dbClient := qry.Use(gdb)
+	ctx := context.Background()
+	if err := gdb.Create(&models.Globals{ID: "1", CashConverters: true}).Error; err != nil {
+		t.Fatalf("create globals: %v", err)
+	}
+
+	// Pre-seed one item that will also appear on newest page 1.
+	if _, err := dbClient.UpsertCashConvertersSummaries(ctx, []qry.CashConvertersDiscoveredSummary{{
+		CanonicalURL: "https://www.cashconverters.com.au/shop/item/023500700001",
+		Title:        "Already Seen Item",
+		Price:        100,
+		TotalPrice:   100,
+	}}, 1, 1, time.Now().UTC()); err != nil {
+		t.Fatalf("seed seen item: %v", err)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/c3api/search/results" {
+			w.Header().Set("Content-Type", "application/json")
+			sort := r.URL.Query().Get("Sort")
+			page := r.URL.Query().Get("page")
+			if sort == "newest" && page == "1" {
+				fmt.Fprint(w, `{"WasSuccessful":true,"Value":{"ProductList":{"ProductListItemCount":100,"ProductListItems":[
+					{"Title":"Already Seen Item","Sp":"$100.00","ShippingCost":"FREE","Url":"/shop/item/023500700001"},
+					{"Title":"New Page 1 Item","Sp":"$120.00","ShippingCost":"FREE","Url":"/shop/item/023500700002"}
+				]}}}`)
+				return
+			}
+			if sort == "newest" && page == "2" {
+				fmt.Fprint(w, `{"WasSuccessful":true,"Value":{"ProductList":{"ProductListItemCount":100,"ProductListItems":[
+					{"Title":"New Page 2 Item","Sp":"$130.00","ShippingCost":"FREE","Url":"/shop/item/023500700003"}
+				]}}}`)
+				return
+			}
+			fmt.Fprint(w, `{"WasSuccessful":true,"Value":{"ProductList":{"ProductListItemCount":100,"ProductListItems":[]}}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<html><body><h1>Item</h1><button>Add to Cart</button></body></html>`)
+	}))
+	defer server.Close()
+
+	scanner := NewCashConvertersScanner(dbClient)
+	scanner.baseURL = server.URL
+	if _, err := scanner.Scan(ctx); err != nil {
+		t.Fatalf("scanner.Scan: %v", err)
+	}
+
+	page2ID := qry.StableListingId("cashConverters", "https://www.cashconverters.com.au/shop/item/023500700003")
+	var listing models.Listing
+	if err := gdb.Where("id = ?", page2ID).First(&listing).Error; err != nil {
+		t.Fatalf("expected head scan to continue past mixed page 1 and discover page 2 item: %v", err)
+	}
+}
+
+func TestCashConvertersTruncatedTailSweepDoesNotIncrementSweepID(t *testing.T) {
+	gdb, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatalf("open memory db: %v", err)
+	}
+	if err := gdb.AutoMigrate(
+		&models.SearchQuery{},
+		&models.UserQuery{},
+		&models.CashConverters{},
+		&models.CashConvertersFilter{},
+		&models.Globals{},
+		&models.Listing{},
+		&models.ListingObservation{},
+		&models.QueryListingState{},
+		&models.CashConvertersScanState{},
+		&models.CashConvertersListingMeta{},
+		&models.CashConvertersDetailJob{},
+		&models.CashConvertersSearchDoc{},
+		&models.CashConvertersDeletedListing{},
+	); err != nil {
+		t.Fatalf("auto migrate: %v", err)
+	}
+
+	dbClient := qry.Use(gdb)
+	ctx := context.Background()
+	if err := gdb.Create(&models.Globals{ID: "1", CashConverters: true}).Error; err != nil {
+		t.Fatalf("create globals: %v", err)
+	}
+
+	// API reports 1000 total items (42 pages) but returns empty pages early (simulating pagination cap).
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"WasSuccessful":true,"Value":{"ProductList":{"ProductListItemCount":1000,"ProductListItems":[]}}}`)
+	}))
+	defer server.Close()
+
+	scanner := NewCashConvertersScanner(dbClient)
+	scanner.baseURL = server.URL
+	if _, err := scanner.Scan(ctx); err != nil {
+		t.Fatalf("scanner.Scan: %v", err)
+	}
+
+	state, err := dbClient.GetCashConvertersScanState(ctx)
+	if err != nil {
+		t.Fatalf("get scan state: %v", err)
+	}
+	if state.CurrentSweepID != 1 {
+		t.Fatalf("expected truncated sweep not to increment CurrentSweepID, got %d", state.CurrentSweepID)
+	}
+	if state.TailNextPage != 1 {
+		t.Fatalf("expected truncated sweep to reset TailNextPage to 1, got %d", state.TailNextPage)
+	}
+}

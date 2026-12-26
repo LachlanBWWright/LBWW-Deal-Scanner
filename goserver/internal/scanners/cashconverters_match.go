@@ -158,10 +158,10 @@ func (s *CashConvertersScanner) evaluateChangedListings(
 			reqPhrases := parsePhrases(valueOr(filter.RequiredPhrases, ""))
 			exclPhrases := parsePhrases(valueOr(filter.ExcludePhrases, ""))
 
-			// Catalog summaries do not contain the full description. Evaluating
-			// before the individual page is fetched can miss excluded phrases and
-			// produce a notification that does not actually satisfy the filter.
-			if doc.LastDetailAt == nil {
+			// Catalog summaries do not contain the full description. When a filter
+			// has exclude phrases, wait for the detail page so we do not notify on
+			// an item whose excluded phrase only appears in the description.
+			if doc.LastDetailAt == nil && len(exclPhrases) > 0 {
 				continue
 			}
 

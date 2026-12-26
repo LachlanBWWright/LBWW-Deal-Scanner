@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"dealscanner/internal/models"
 )
 
 type RetentionPolicy struct {
@@ -39,11 +41,15 @@ func (q *Query) PruneDatabase(ctx context.Context, now time.Time, policy Retenti
 	}
 	if policy.ListingRetention > 0 {
 		cutoff := now.Add(-policy.ListingRetention)
+		listingDeleteSQL := `DELETE FROM Listing WHERE rowid IN (SELECT rowid FROM Listing WHERE lastSeenAt < ? AND NOT EXISTS (SELECT 1 FROM QueryListingState s WHERE s.listingId=Listing.id) AND NOT EXISTS (SELECT 1 FROM ListingObservation o WHERE o.listingId=Listing.id) ORDER BY lastSeenAt,rowid LIMIT 200)`
+		if q.db.WithContext(ctx).Migrator().HasTable(&models.CashConvertersListingMeta{}) {
+			listingDeleteSQL = `DELETE FROM Listing WHERE rowid IN (SELECT rowid FROM Listing WHERE lastSeenAt < ? AND NOT EXISTS (SELECT 1 FROM QueryListingState s WHERE s.listingId=Listing.id) AND NOT EXISTS (SELECT 1 FROM ListingObservation o WHERE o.listingId=Listing.id) AND (source <> 'cashConverters' OR NOT EXISTS (SELECT 1 FROM CashConvertersListingMeta m WHERE m.listingId=Listing.id AND m.sourceStatus IN ('available', 'suspected_missing'))) ORDER BY lastSeenAt,rowid LIMIT 200)`
+		}
 		steps = append(steps, pruneStep{
 			sql:  `DELETE FROM QueryListingState WHERE rowid IN (SELECT rowid FROM QueryListingState WHERE lastEvaluatedAt < ? AND (lastNotifiedAt IS NULL OR lastNotifiedAt < ?) ORDER BY lastEvaluatedAt LIMIT 200)`,
 			args: []interface{}{cutoff, cutoff}, deleted: &result.QueryListingStatesDeleted,
 		}, pruneStep{
-			sql:  `DELETE FROM Listing WHERE rowid IN (SELECT rowid FROM Listing WHERE lastSeenAt < ? AND NOT EXISTS (SELECT 1 FROM QueryListingState s WHERE s.listingId=Listing.id) AND NOT EXISTS (SELECT 1 FROM ListingObservation o WHERE o.listingId=Listing.id) ORDER BY lastSeenAt,rowid LIMIT 200)`,
+			sql:  listingDeleteSQL,
 			args: []interface{}{cutoff}, deleted: &result.ListingsDeleted,
 		})
 	}
