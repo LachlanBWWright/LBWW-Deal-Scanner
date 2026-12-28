@@ -54,7 +54,9 @@ func (s *SalvosScanner) Scan(ctx context.Context) ([]notifications.AppNotificati
 			continue
 		}
 
-		time.Sleep(3 * time.Second) // rate limiting protection
+		if !sleepWithContext(ctx, 1500*time.Millisecond) {
+			return nil, ctx.Err()
+		}
 
 		listings, err := s.scrapeSalvos(ctx, *item.Name)
 		if err != nil {
@@ -178,8 +180,9 @@ func (s *SalvosScanner) scrapeSalvos(ctx context.Context, term string) ([]qry.Di
 	return listings, nil
 }
 
+var salvosPriceCleanRegex = regexp.MustCompile(`[^0-9.]`)
+
 func parseSalvosPrice(priceText string) (float64, error) {
-	reg := regexp.MustCompile(`[^0-9.]`)
-	clean := reg.ReplaceAllString(priceText, "")
+	clean := salvosPriceCleanRegex.ReplaceAllString(priceText, "")
 	return strconv.ParseFloat(clean, 64)
 }

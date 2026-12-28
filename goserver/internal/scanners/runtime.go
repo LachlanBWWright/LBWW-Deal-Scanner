@@ -327,7 +327,7 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 		return prepErr
 	}
 
-	// Execute registered scanners sequentially.
+	eligible := make([]Scanner, 0, len(r.scanners))
 	for _, sc := range r.scanners {
 		if sc.Name() == "Steam Market" && steamScanCnt < 55 {
 			continue
@@ -335,19 +335,81 @@ func (r *Runner) runScanPass(ctx context.Context, steamScanCnt, csTradeScanCnt i
 		if (sc.Name() == "CS Trade" || sc.Name() == "Loot Farm" || sc.Name() == "Trade It") && csTradeScanCnt < 100 {
 			continue
 		}
+		eligible = append(eligible, sc)
+	}
+	r.executeScannerLanes(ctx, eligible, false)
+	return nil
+}
 
-		log.Printf("Executing scanner: %s", sc.Name())
-		notifs, err := r.scanWithTimedStatus(ctx, sc)
-		if err != nil {
-			log.Printf("Scanner %q encountered an error: %v", sc.Name(), err)
-		}
+func isBrowserScanner(name string) bool {
+	switch name {
+	case "Ebay", "Salvos", "Gumtree":
+		return true
+	default:
+		return false
+	}
+}
 
-		if len(notifs) > 0 {
-			log.Printf("Scanner %q found %d new deals", sc.Name(), len(notifs))
-			r.publish(ctx, notifs)
+// executeScannerLanes runs browser-backed scanners and HTTP-only scanners in
+// parallel lanes so slow Chromium scrapes (e.g. eBay) do not stall pure-HTTP
+// scanners (e.g. Cash Converters). Maintenance still serializes via scanMu.
+func (r *Runner) executeScannerLanes(ctx context.Context, list []Scanner, manual bool) {
+	var browserLane, httpLane []Scanner
+	for _, sc := range list {
+		if isBrowserScanner(sc.Name()) {
+			browserLane = append(browserLane, sc)
+		} else {
+			httpLane = append(httpLane, sc)
 		}
 	}
-	return nil
+
+	runLane := func(lane []Scanner) {
+		for _, sc := range lane {
+			if ctx.Err() != nil {
+				return
+			}
+			if manual {
+				log.Printf("[Manual] Executing scanner: %s", sc.Name())
+			} else {
+				log.Printf("Executing scanner: %s", sc.Name())
+			}
+			notifs, err := r.scanWithTimedStatus(ctx, sc)
+			if err != nil {
+				if manual {
+					log.Printf("[Manual] Scanner %q failed: %v", sc.Name(), err)
+				} else {
+					log.Printf("Scanner %q encountered an error: %v", sc.Name(), err)
+				}
+			}
+			if len(notifs) > 0 {
+				if !manual {
+					log.Printf("Scanner %q found %d new deals", sc.Name(), len(notifs))
+				}
+				r.publish(ctx, notifs)
+			}
+		}
+	}
+
+	if len(browserLane) > 0 && len(httpLane) > 0 {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			runLane(browserLane)
+		}()
+		go func() {
+			defer wg.Done()
+			runLane(httpLane)
+		}()
+		wg.Wait()
+		return
+	}
+	if len(browserLane) > 0 {
+		runLane(browserLane)
+	}
+	if len(httpLane) > 0 {
+		runLane(httpLane)
+	}
 }
 
 func (r *Runner) publish(ctx context.Context, notifs []notifications.AppNotification) {
@@ -397,16 +459,7 @@ func (r *Runner) RunManualScanOnce(ctx context.Context) {
 
 	log.Println("Manual scan run started...")
 
-	for _, sc := range r.scanners {
-		log.Printf("[Manual] Executing scanner: %s", sc.Name())
-		notifs, err := r.scanWithTimedStatus(ctx, sc)
-		if err != nil {
-			log.Printf("[Manual] Scanner %q failed: %v", sc.Name(), err)
-		}
-		if len(notifs) > 0 {
-			r.publish(ctx, notifs)
-		}
-	}
+	r.executeScannerLanes(ctx, r.scanners, true)
 
 	r.stateManager.FinishScanRun(record, nil)
 	log.Println("Manual scan run completed.")

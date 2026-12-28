@@ -162,7 +162,7 @@ func (e *EbayScanner) Scan(ctx context.Context) ([]notifications.AppNotification
 			return nil, err
 		}
 
-		if !sleepWithContext(ctx, 3*time.Second) {
+		if !sleepWithContext(ctx, 1*time.Second) {
 			return nil, ctx.Err()
 		}
 	}
@@ -241,14 +241,18 @@ func (e *EbayScanner) scrapeEbay(ctx context.Context, url string) ([]qry.Discove
 	return listings, nil
 }
 
+var (
+	ebayPriceCleanRegex = regexp.MustCompile(`[^0-9.]`)
+	ebayItemIDRegex     = regexp.MustCompile(`\/itm\/(\d+)`)
+)
+
 func parsePrice(priceText string) (float64, string) {
 	// e.g. "AU $12.34" or "$12.34 to $15.00"
 	if idx := strings.Index(priceText, " to "); idx != -1 {
 		priceText = priceText[:idx]
 	}
 
-	reg := regexp.MustCompile(`[^0-9.]`)
-	clean := reg.ReplaceAllString(priceText, "")
+	clean := ebayPriceCleanRegex.ReplaceAllString(priceText, "")
 	val, err := strconv.ParseFloat(clean, 64)
 	if err != nil {
 		return 0, ""
@@ -262,8 +266,7 @@ func parsePrice(priceText string) (float64, string) {
 }
 
 func parseExternalId(url string) *string {
-	reg := regexp.MustCompile(`\/itm\/(\d+)`)
-	matches := reg.FindStringSubmatch(url)
+	matches := ebayItemIDRegex.FindStringSubmatch(url)
 	if len(matches) > 1 {
 		return &matches[1]
 	}

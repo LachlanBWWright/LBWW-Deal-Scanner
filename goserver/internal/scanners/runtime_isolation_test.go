@@ -55,3 +55,47 @@ func TestMaintenanceCannotOverlapScheduledOrManualScan(t *testing.T) {
 		t.Fatalf("expected both scan passes to finish, got %d", scans.Load())
 	}
 }
+
+type namedLaneScanner struct {
+	name  string
+	enter func()
+}
+
+func (s namedLaneScanner) Name() string { return s.name }
+func (s namedLaneScanner) Scan(context.Context) ([]notifications.AppNotification, error) {
+	s.enter()
+	return nil, nil
+}
+
+func TestBrowserAndHTTPScannerLanesRunConcurrently(t *testing.T) {
+	runner := NewRunner(&config.Config{}, nil, runtime.NewStateManager(3000), nil, nil)
+	browserEntered := make(chan struct{})
+	httpEntered := make(chan struct{})
+
+	runner.RegisterScanner(namedLaneScanner{
+		name: "Ebay",
+		enter: func() {
+			close(browserEntered)
+			<-httpEntered
+		},
+	})
+	runner.RegisterScanner(namedLaneScanner{
+		name: "Cash Converters",
+		enter: func() {
+			close(httpEntered)
+			<-browserEntered
+		},
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = runner.runScanPass(context.Background(), 0, 0)
+	}()
+
+	select {
+	case <-done:
+	case <-context.Background().Done():
+		t.Fatal("unexpected context cancel")
+	}
+}

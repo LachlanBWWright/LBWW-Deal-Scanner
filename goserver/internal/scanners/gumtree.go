@@ -53,7 +53,9 @@ func (s *GumtreeScanner) Scan(ctx context.Context) ([]notifications.AppNotificat
 			continue
 		}
 
-		time.Sleep(3 * time.Second) // rate limiting protection
+		if !sleepWithContext(ctx, 1500*time.Millisecond) {
+			return nil, ctx.Err()
+		}
 
 		listings, err := s.scrapeGumtree(ctx, *item.Url)
 		if err != nil {
@@ -172,12 +174,13 @@ func (s *GumtreeScanner) scrapeGumtree(ctx context.Context, searchUrl string) ([
 	return listings, nil
 }
 
+var gumtreePriceCleanRegex = regexp.MustCompile(`[^0-9.]`)
+
 func parseGumtreePrice(priceText string) (float64, error) {
 	if strings.Contains(strings.ToLower(priceText), "free") {
 		return 0, nil
 	}
-	reg := regexp.MustCompile(`[^0-9.]`)
-	clean := reg.ReplaceAllString(priceText, "")
+	clean := gumtreePriceCleanRegex.ReplaceAllString(priceText, "")
 	pVal, err := strconv.ParseFloat(clean, 64)
 	if err != nil {
 		return 0, err
