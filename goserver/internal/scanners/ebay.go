@@ -27,7 +27,7 @@ type EbayScanner struct {
 
 const (
 	ebayMaxQueriesPerPass = 30
-	ebayPassBudget        = 120 * time.Second
+	ebayPassBudget        = 60 * time.Second
 	ebayPageTimeout       = 15 * time.Second
 )
 
